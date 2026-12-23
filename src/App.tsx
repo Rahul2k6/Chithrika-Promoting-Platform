@@ -13,7 +13,6 @@ import { IntroSection } from './components/IntroSection';
 import { JourneySection } from './components/JourneySection';
 import { Navbar } from './components/Navbar';
 import { TeamSection } from './components/TeamSection';
-import { CinemaFXProvider } from './components/ThunderGlitchFX';
 import { WorkspaceSection } from './components/WorkspaceSection';
 
 function ScrollProgressRail() {
@@ -38,28 +37,26 @@ export default function App() {
 
   return (
     <MotionConfig reducedMotion="user">
-      <CinemaFXProvider>
-        <div className="min-h-screen bg-[#070605] text-[#F5F2EC]">
-          <ScrollProgressRail />
-          <Navbar />
-          <main>
-            <IntroSection />
-            <HeroSection />
-            <JourneySection />
-            <WorkspaceSection />
-            <CineLinkSection />
-            <CreatorsSection />
-            <OfflinePhilosophySection />
-            <DownloadSection />
-            <TeamSection />
-          </main>
-          <Footer onOpenContact={() => setContactOpen(true)} />
-          <ContactModal
-            open={contactOpen}
-            onClose={() => setContactOpen(false)}
-          />
-        </div>
-      </CinemaFXProvider>
+      <div className="min-h-screen bg-[#070605] text-[#F5F2EC]">
+        <ScrollProgressRail />
+        <Navbar />
+        <main>
+          <IntroSection />
+          <HeroSection />
+          <JourneySection />
+          <WorkspaceSection />
+          <CineLinkSection />
+          <CreatorsSection />
+          <OfflinePhilosophySection />
+          <DownloadSection />
+          <TeamSection />
+        </main>
+        <Footer onOpenContact={() => setContactOpen(true)} />
+        <ContactModal
+          open={contactOpen}
+          onClose={() => setContactOpen(false)}
+        />
+      </div>
     </MotionConfig>
   );
 }

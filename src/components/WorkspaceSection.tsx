@@ -4,7 +4,6 @@ import { useEffect, useState } from 'react';
 import { WORKSPACE_MODULES, type WorkspaceModule } from '../data/studioData';
 import { CINEMA_EASE, FilmReveal } from './MotionPrimitives';
 import { SafeImage } from './SafeImage';
-import { useCinemaFX } from './ThunderGlitchFX';
 
 function EditorialModuleVisual({ module }: { module: WorkspaceModule }) {
   if (module.visualKind === 'photo' && module.image) {
@@ -86,7 +85,6 @@ function EditorialModuleVisual({ module }: { module: WorkspaceModule }) {
 
 export function WorkspaceSection() {
   const [selected, setSelected] = useState<WorkspaceModule | null>(null);
-  const { triggerGlitch } = useCinemaFX();
 
   useEffect(() => {
     if (!selected) return;
@@ -98,7 +96,6 @@ export function WorkspaceSection() {
   }, [selected]);
 
   const handleOpenModule = (mod: WorkspaceModule) => {
-    triggerGlitch();
     setSelected(mod);
   };
 

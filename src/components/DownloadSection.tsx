@@ -4,21 +4,14 @@ import { RELEASE_CONFIG } from '../config/release';
 import { MEDIA_ASSETS } from '../data/studioData';
 import { CINEMA_EASE, FilmReveal } from './MotionPrimitives';
 import { SafeImage } from './SafeImage';
-import { useCinemaFX } from './ThunderGlitchFX';
 
 export function DownloadSection() {
-  const { triggerStrike, triggerGlitch } = useCinemaFX();
 
   return (
     <section
       id="download"
       className="relative overflow-hidden border-t border-[#201C17] bg-[#0B0A08] py-24 text-[#F5F2EC] sm:py-32 lg:py-36"
     >
-      {/* Distant ambient storm flash */}
-      <div
-        aria-hidden="true"
-        className="storm-glow pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_70%_50%_at_75%_50%,rgba(220,238,255,0.22)_0%,rgba(201,172,119,0.12)_45%,transparent_80%)]"
-      />
       <div
         aria-hidden="true"
         className="film-grain pointer-events-none absolute inset-0 opacity-[0.04]"
@@ -106,7 +99,6 @@ export function DownloadSection() {
                 href={RELEASE_CONFIG.apkUrl}
                 download={RELEASE_CONFIG.apkFilename}
                 rel="noopener noreferrer"
-                onClick={() => triggerStrike(true)}
                 className="cta-sheen relative inline-flex h-13 w-full items-center justify-center gap-2.5 overflow-hidden whitespace-nowrap bg-[#C9AC77] px-8 text-[13px] font-semibold tracking-[0.06em] text-[#070605] transition-colors duration-200 hover:bg-[#E5CFA0] sm:w-auto"
               >
                 <Download className="h-4 w-4 stroke-[1.75]" aria-hidden="true" />
@@ -117,7 +109,6 @@ export function DownloadSection() {
                 href={RELEASE_CONFIG.releasePageUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                onClick={() => triggerGlitch()}
                 className="inline-flex h-13 w-full items-center justify-center gap-2 whitespace-nowrap border border-[#2F2A23] px-7 text-[13px] font-medium tracking-[0.05em] text-[#F5F2EC] transition-colors duration-200 hover:border-[#C9AC77] hover:text-[#E5CFA0] sm:w-auto"
               >
                 View v1.0.0 release
@@ -178,7 +169,7 @@ export function DownloadSection() {
                       className="logo-screen h-full w-full object-contain drop-shadow-[0_0_24px_rgba(201,172,119,0.3)]"
                     />
                   </div>
-                  <p className="ambient-glitch-title mt-6 font-serif text-3xl font-medium tracking-[0.22em] text-[#FAF8F4] uppercase">
+                  <p className="mt-6 font-serif text-3xl font-medium tracking-[0.22em] text-[#FAF8F4] uppercase">
                     Chithrika
                   </p>
                   <p className="mt-2 font-serif text-base italic text-[#C9AC77]">

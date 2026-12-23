@@ -1,12 +1,9 @@
-import { useCinemaFX } from './ThunderGlitchFX';
-
 interface FooterProps {
   onOpenContact: () => void;
 }
 
 export function Footer({ onOpenContact }: FooterProps) {
   const year = new Date().getFullYear();
-  const { triggerGlitch, triggerStrike } = useCinemaFX();
 
   return (
     <footer className="border-t border-[#201C17] bg-[#070605] text-[#F5F2EC]">
@@ -15,7 +12,6 @@ export function Footer({ onOpenContact }: FooterProps) {
           <div>
             <a
               href="#intro"
-              onClick={() => triggerStrike()}
               className="font-serif text-3xl font-medium tracking-[0.22em] text-[#FAF8F4] uppercase transition-colors hover:text-[#C9AC77]"
             >
               Chithrika
@@ -29,47 +25,24 @@ export function Footer({ onOpenContact }: FooterProps) {
             aria-label="Footer navigation"
             className="flex flex-wrap items-center gap-x-8 gap-y-4 text-[13px] font-medium text-[#C8C1B4]"
           >
-            <a
-              href="#hero"
-              onClick={() => triggerGlitch()}
-              className="transition-colors hover:text-[#FAF8F4]"
-            >
+            <a href="#hero" className="transition-colors hover:text-[#FAF8F4]">
               About Chithrika
             </a>
-            <a
-              href="#workspace"
-              onClick={() => triggerGlitch()}
-              className="transition-colors hover:text-[#FAF8F4]"
-            >
+            <a href="#workspace" className="transition-colors hover:text-[#FAF8F4]">
               Product
             </a>
-            <a
-              href="#cinelink"
-              onClick={() => triggerStrike()}
-              className="transition-colors hover:text-[#FAF8F4]"
-            >
+            <a href="#cinelink" className="transition-colors hover:text-[#FAF8F4]">
               CineLink
             </a>
-            <a
-              href="#download"
-              onClick={() => triggerGlitch()}
-              className="transition-colors hover:text-[#FAF8F4]"
-            >
+            <a href="#download" className="transition-colors hover:text-[#FAF8F4]">
               Download
             </a>
-            <a
-              href="#team"
-              onClick={() => triggerGlitch()}
-              className="transition-colors hover:text-[#FAF8F4]"
-            >
+            <a href="#team" className="transition-colors hover:text-[#FAF8F4]">
               Team
             </a>
             <button
               type="button"
-              onClick={() => {
-                triggerGlitch();
-                onOpenContact();
-              }}
+              onClick={onOpenContact}
               className="transition-colors hover:text-[#FAF8F4]"
             >
               Contact

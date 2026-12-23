@@ -2,7 +2,6 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { Menu, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { CINEMA_EASE } from './MotionPrimitives';
-import { useCinemaFX } from './ThunderGlitchFX';
 
 const NAV_LINKS = [
   { label: 'Journey', href: '#journey' },
@@ -14,7 +13,6 @@ const NAV_LINKS = [
 export function Navbar() {
   const [scrolled, setScrolled] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
-  const { triggerGlitch, triggerStrike } = useCinemaFX();
 
   useEffect(() => {
     const handleScroll = () => {
@@ -34,13 +32,8 @@ export function Navbar() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [mobileOpen]);
 
-  const handleNavClick = (href: string) => {
+  const handleNavClick = () => {
     setMobileOpen(false);
-    if (href === '#cinelink') {
-      triggerStrike();
-    } else {
-      triggerGlitch();
-    }
   };
 
   return (
@@ -56,7 +49,6 @@ export function Navbar() {
           {/* Zone 1: Single-line brand wordmark */}
           <a
             href="#intro"
-            onClick={() => triggerGlitch()}
             className="shrink-0 whitespace-nowrap font-serif text-xl font-medium tracking-[0.2em] text-[#FAF8F4] uppercase transition-colors duration-200 hover:text-[#C9AC77]"
           >
             Chithrika
@@ -71,7 +63,7 @@ export function Navbar() {
               <a
                 key={link.href}
                 href={link.href}
-                onClick={() => handleNavClick(link.href)}
+                onClick={handleNavClick}
                 className="group relative shrink-0 whitespace-nowrap text-[13px] font-medium tracking-wide text-[#C8C1B4] transition-colors duration-200 hover:text-[#FAF8F4]"
               >
                 {link.label}
@@ -87,7 +79,6 @@ export function Navbar() {
           <div className="flex shrink-0 items-center gap-3">
             <a
               href="#download"
-              onClick={() => triggerGlitch()}
               className="cta-sheen relative hidden shrink-0 overflow-hidden whitespace-nowrap bg-[#C9AC77] px-5 py-2 text-[12px] font-semibold tracking-[0.06em] text-[#070605] transition-colors duration-200 hover:bg-[#E5CFA0] md:inline-flex"
             >
               Download
@@ -123,7 +114,7 @@ export function Navbar() {
                 <a
                   key={link.href}
                   href={link.href}
-                  onClick={() => handleNavClick(link.href)}
+                  onClick={handleNavClick}
                   className="border-b border-[#25211C] py-4 font-serif text-2xl font-normal tracking-wide text-[#F5F2EC] transition-colors hover:text-[#C9AC77]"
                 >
                   {link.label}
@@ -131,7 +122,7 @@ export function Navbar() {
               ))}
               <a
                 href="#download"
-                onClick={() => handleNavClick('#download')}
+                onClick={handleNavClick}
                 className="mt-6 inline-flex h-12 w-full items-center justify-center bg-[#C9AC77] px-6 text-sm font-semibold tracking-[0.06em] text-[#070605] transition-colors hover:bg-[#E5CFA0]"
               >
                 Download for Android

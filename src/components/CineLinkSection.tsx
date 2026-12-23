@@ -5,7 +5,6 @@ import { CINELINK_PILLARS, MEDIA_ASSETS } from '../data/studioData';
 import { LiveTimecode } from './LiveTimecode';
 import { CINEMA_EASE, FilmReveal } from './MotionPrimitives';
 import { SafeImage } from './SafeImage';
-import { useCinemaFX } from './ThunderGlitchFX';
 
 type LinkMode = 'lan' | 'webrtc';
 
@@ -190,12 +189,10 @@ function CineLinkTopologyDiagram({ mode }: { mode: LinkMode }) {
 
 export function CineLinkSection() {
   const [mode, setMode] = useState<LinkMode>('lan');
-  const { triggerStrike } = useCinemaFX();
 
   const handleModeSwitch = (nextMode: LinkMode) => {
     if (nextMode === mode) return;
     setMode(nextMode);
-    triggerStrike();
   };
 
   return (
@@ -203,10 +200,6 @@ export function CineLinkSection() {
       id="cinelink"
       className="relative overflow-hidden border-t border-[#201C17] bg-[#070605] py-24 text-[#F5F2EC] sm:py-32 lg:py-36"
     >
-      <div
-        aria-hidden="true"
-        className="storm-glow pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_65%_40%_at_75%_20%,rgba(158,203,255,0.22)_0%,transparent_75%)]"
-      />
       <div
         aria-hidden="true"
         className="film-grain pointer-events-none absolute inset-0 opacity-[0.045]"

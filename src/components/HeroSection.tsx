@@ -5,7 +5,6 @@ import {
   FileText,
   Film,
   Radio,
-  Zap,
 } from 'lucide-react';
 import { useState } from 'react';
 import { MEDIA_ASSETS } from '../data/studioData';
@@ -13,7 +12,6 @@ import { LiveScreenplayPreview } from './LiveScreenplayPreview';
 import { LiveTimecode } from './LiveTimecode';
 import { CINEMA_EASE, FilmReveal } from './MotionPrimitives';
 import { SafeImage } from './SafeImage';
-import { useCinemaFX } from './ThunderGlitchFX';
 
 type ConceptTab = 'screenplay' | 'storyboard' | 'cinelink' | 'export';
 
@@ -194,11 +192,9 @@ function AndroidLivePreviewScreen({ activeTab }: { activeTab: ConceptTab }) {
 
 export function HeroSection() {
   const [activeTab, setActiveTab] = useState<ConceptTab>('screenplay');
-  const { triggerGlitch, triggerStrike } = useCinemaFX();
 
   const handleTabChange = (tab: ConceptTab) => {
     setActiveTab(tab);
-    triggerGlitch();
   };
 
   return (
@@ -243,21 +239,22 @@ export function HeroSection() {
             <div className="mt-10 flex flex-wrap items-center gap-5 sm:gap-7">
               <a
                 href="#workspace"
-                onClick={() => triggerGlitch()}
                 className="cta-sheen relative inline-flex h-12 items-center justify-center gap-2.5 overflow-hidden whitespace-nowrap bg-[#FAF8F4] px-7 text-[13px] font-semibold tracking-[0.06em] text-[#070605] transition-colors duration-200 hover:bg-[#E5CFA0]"
               >
                 Explore the workspace
                 <ArrowRight className="h-4 w-4 stroke-[1.5]" aria-hidden="true" />
               </a>
 
-              <button
-                type="button"
-                onClick={() => triggerStrike(true)}
-                className="inline-flex h-12 items-center justify-center gap-2 whitespace-nowrap border border-[#2F2A23] bg-[#14120F] px-6 text-[13px] font-medium tracking-[0.04em] text-[#DCEEFF] transition-colors hover:border-[#C9AC77] hover:text-[#FAF8F4]"
+              <a
+                href="#cinelink"
+                className="group relative whitespace-nowrap text-[13px] font-medium tracking-[0.04em] text-[#FAF8F4]"
               >
-                <Zap className="h-3.5 w-3.5 stroke-[1.75] text-[#C9AC77]" aria-hidden="true" />
-                Test Thunder Transition
-              </button>
+                Discover CineLink
+                <span
+                  aria-hidden="true"
+                  className="mt-1 block h-px w-full bg-[#C9AC77]/65 transition-colors group-hover:bg-[#E5CFA0]"
+                />
+              </a>
             </div>
           </FilmReveal>
 
@@ -352,7 +349,7 @@ export function HeroSection() {
           </motion.div>
 
           <p className="mt-6 text-center text-[12px] tracking-wide text-[#938C80]">
-            Illustrative live preview concept · Tap tabs for glitch transition
+            Illustrative live preview concept · Tap tabs to explore
           </p>
         </FilmReveal>
       </div>

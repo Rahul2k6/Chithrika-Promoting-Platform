@@ -10,7 +10,6 @@ import { LiveScreenplayPreview } from './LiveScreenplayPreview';
 import { LiveTimecode } from './LiveTimecode';
 import { CINEMA_EASE, FilmReveal } from './MotionPrimitives';
 import { SafeImage } from './SafeImage';
-import { useCinemaFX } from './ThunderGlitchFX';
 
 const PLAN_SLIDES = [
   {
@@ -44,7 +43,6 @@ const PLAN_SLIDES = [
 
 function PitchInteractivePlate() {
   const [slideIdx, setSlideIdx] = useState(0);
-  const { triggerGlitch } = useCinemaFX();
   const active = PLAN_SLIDES[slideIdx];
 
   return (
@@ -81,7 +79,6 @@ function PitchInteractivePlate() {
               type="button"
               onClick={() => {
                 setSlideIdx(idx);
-                triggerGlitch();
               }}
               className={`px-2.5 py-1 font-mono text-[10px] font-medium transition-colors ${
                 idx === slideIdx
@@ -140,7 +137,6 @@ const PRODUCE_FEEDS = [
 
 function ProduceInteractivePlate() {
   const [feedIdx, setFeedIdx] = useState(0);
-  const { triggerGlitch } = useCinemaFX();
   const feed = PRODUCE_FEEDS[feedIdx];
 
   return (
@@ -183,7 +179,6 @@ function ProduceInteractivePlate() {
               type="button"
               onClick={() => {
                 setFeedIdx(idx);
-                triggerGlitch();
               }}
               className={`px-2.5 py-1 font-mono text-[10px] font-medium transition-colors ${
                 idx === feedIdx
@@ -241,7 +236,6 @@ const MULTICAM_TRACKS = [
 
 function MulticamVisualPlate() {
   const [activeTrack, setActiveTrack] = useState(0);
-  const { triggerGlitch } = useCinemaFX();
   const track = MULTICAM_TRACKS[activeTrack];
 
   return (
@@ -289,7 +283,6 @@ function MulticamVisualPlate() {
               type="button"
               onClick={() => {
                 setActiveTrack(idx);
-                triggerGlitch();
               }}
               className="block w-full text-left"
             >
@@ -349,12 +342,10 @@ function StageVisual({ stage }: { stage: JourneyStage }) {
 export function JourneySection() {
   const railRef = useRef<HTMLDivElement>(null);
   const [activeIndex, setActiveIndex] = useState(0);
-  const { triggerGlitch } = useCinemaFX();
 
   const scrollToStage = (index: number) => {
     const clamped = Math.max(0, Math.min(JOURNEY_STAGES.length - 1, index));
     setActiveIndex(clamped);
-    triggerGlitch();
     const rail = railRef.current;
     if (!rail) return;
     const card = rail.children[clamped] as HTMLElement | undefined;
@@ -481,7 +472,6 @@ export function JourneySection() {
             key={stage.index}
             onClick={() => {
               setActiveIndex(idx);
-              triggerGlitch();
             }}
             className="group w-[86vw] shrink-0 snap-start cursor-pointer sm:w-[450px] lg:w-[490px]"
           >

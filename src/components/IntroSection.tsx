@@ -1,15 +1,13 @@
 import { motion, useScroll, useTransform } from 'framer-motion';
-import { ArrowDown, ArrowRight, Download, Zap } from 'lucide-react';
+import { ArrowDown, ArrowRight, Download } from 'lucide-react';
 import { useRef } from 'react';
 import { MEDIA_ASSETS } from '../data/studioData';
 import { LiveTimecode } from './LiveTimecode';
 import { CINEMA_EASE } from './MotionPrimitives';
 import { SafeImage } from './SafeImage';
-import { useCinemaFX } from './ThunderGlitchFX';
 
 export function IntroSection() {
   const sectionRef = useRef<HTMLElement>(null);
-  const { triggerStrike, triggerGlitch } = useCinemaFX();
 
   const { scrollYProgress } = useScroll({
     target: sectionRef,
@@ -45,16 +43,10 @@ export function IntroSection() {
         <div className="absolute inset-0 bg-[radial-gradient(circle_at_center,rgba(7,6,5,0.18)_0%,rgba(7,6,5,0.9)_76%)]" />
       </motion.div>
 
-      {/* Distant storm lightning horizon glow */}
+      {/* Subtle static film grain (zero CPU cost) */}
       <div
         aria-hidden="true"
-        className="storm-glow pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_80%_45%_at_50%_0%,rgba(220,238,255,0.6)_0%,rgba(201,172,119,0.22)_45%,transparent_80%)]"
-      />
-
-      {/* Live animated film grain + subtle cinema scanlines */}
-      <div
-        aria-hidden="true"
-        className="film-grain film-grain-live pointer-events-none absolute -inset-4 opacity-[0.06]"
+        className="film-grain pointer-events-none absolute inset-0 opacity-[0.045]"
       />
       <div
         aria-hidden="true"
@@ -106,29 +98,14 @@ export function IntroSection() {
           </div>
         </motion.div>
 
-        <motion.div
+        <motion.h1
           initial={{ opacity: 0, y: 18 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.85, delay: 0.14, ease: CINEMA_EASE }}
-          className="relative"
+          className="font-serif text-[clamp(3.15rem,8.4vw,6.6rem)] font-medium leading-[0.95] tracking-[0.22em] text-[#FAF8F4] uppercase"
         >
-          <h1 className="ambient-glitch-title font-serif text-[clamp(3.15rem,8.4vw,6.6rem)] font-medium leading-[0.95] tracking-[0.22em] text-[#FAF8F4] uppercase">
-            Chithrika
-          </h1>
-          {/* Subtle RGB split echo layer triggered briefly on arrival */}
-          <span
-            aria-hidden="true"
-            className="glitch-layer-cyan pointer-events-none absolute inset-0 select-none font-serif text-[clamp(3.15rem,8.4vw,6.6rem)] font-medium leading-[0.95] tracking-[0.22em] text-[#9ECBFF] uppercase"
-          >
-            Chithrika
-          </span>
-          <span
-            aria-hidden="true"
-            className="glitch-layer-gold pointer-events-none absolute inset-0 select-none font-serif text-[clamp(3.15rem,8.4vw,6.6rem)] font-medium leading-[0.95] tracking-[0.22em] text-[#E5CFA0] uppercase"
-          >
-            Chithrika
-          </span>
-        </motion.div>
+          Chithrika
+        </motion.h1>
 
         <motion.p
           initial={{ opacity: 0, y: 14 }}
@@ -156,7 +133,6 @@ export function IntroSection() {
         >
           <a
             href="#hero"
-            onClick={() => triggerGlitch()}
             className="cta-sheen relative inline-flex h-12 w-full items-center justify-center gap-2.5 overflow-hidden whitespace-nowrap bg-[#C9AC77] px-7 text-[13px] font-semibold tracking-[0.06em] text-[#070605] transition-colors duration-200 hover:bg-[#E5CFA0] sm:w-auto"
           >
             Explore Chithrika
@@ -165,21 +141,11 @@ export function IntroSection() {
 
           <a
             href="#download"
-            onClick={() => triggerGlitch()}
             className="inline-flex h-12 w-full items-center justify-center gap-2.5 whitespace-nowrap border border-[#C9AC77]/55 bg-[#0C0B09]/65 px-7 text-[13px] font-medium tracking-[0.06em] text-[#F5F2EC] backdrop-blur-sm transition-colors duration-200 hover:border-[#E5CFA0] hover:bg-[#C9AC77]/15 sm:w-auto"
           >
             <Download className="h-4 w-4 stroke-[1.5]" aria-hidden="true" />
             Download for Android
           </a>
-
-          <button
-            type="button"
-            onClick={() => triggerStrike(true)}
-            className="inline-flex h-12 w-full items-center justify-center gap-2 whitespace-nowrap border border-[#322C24] bg-[#0C0B09]/80 px-5 text-[12px] font-medium tracking-[0.06em] text-[#DCEEFF] transition-colors duration-200 hover:border-[#9ECBFF]/70 hover:bg-[#17212E]/70 sm:w-auto"
-          >
-            <Zap className="h-3.5 w-3.5 stroke-[1.75]" aria-hidden="true" />
-            Trigger Strike FX
-          </button>
         </motion.div>
       </motion.div>
 
