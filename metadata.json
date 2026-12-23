@@ -1,0 +1,6 @@
+{
+  "name": "Chithrika",
+  "description": "An Android-first filmmaking studio uniting screenplays, storyboards, pitch decks, production planning, CineLink monitoring, and PDF export in one offline-first workspace.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
