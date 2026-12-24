@@ -8,6 +8,7 @@ const NAV_LINKS = [
   { label: 'Workspace', href: '#workspace' },
   { label: 'CineLink', href: '#cinelink' },
   { label: 'Philosophy', href: '#philosophy' },
+  { label: 'Team', href: '#team' },
 ] as const;
 
 export function Navbar() {
@@ -54,10 +55,10 @@ export function Navbar() {
             Chithrika
           </a>
 
-          {/* Zone 2: 4 concise single-line nav links */}
+          {/* Zone 2: 5 concise single-line nav links */}
           <nav
             aria-label="Primary navigation"
-            className="hidden items-center gap-8 md:flex"
+            className="hidden items-center gap-7 md:flex lg:gap-8"
           >
             {NAV_LINKS.map((link) => (
               <a
