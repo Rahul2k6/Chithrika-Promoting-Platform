@@ -30,15 +30,19 @@ const FOUNDER_LEADERS = [
 const MARKETING_TEAM = [
   {
     name: 'Nagendra Bonkuri',
-    role: 'Social Media Marketing',
-    note: 'Outreach, community storytelling, and connecting Chithrika with independent filmmakers.',
+    kicker: 'Social Media Marketing · Reach & Momentum',
+    tagline: 'Turning a filmmaking app into a movement.',
+    note: 'The engine driving Chithrika straight into the feeds of independent filmmakers, film students, and dreamers—building relentless buzz, bold outreach, and a growing creator wave.',
+    highlights: 'Creator Reach · Community Buzz · Launch Momentum',
     image: '/assets/aistudio/WhatsApp_Image_2026-12-24_at_11.34.55_AM_b405497f.jpeg',
     imageAlt: 'Portrait of Nagendra Bonkuri, Social Media Marketing for Chithrika',
   },
   {
     name: 'Chethan Neelapu',
-    role: 'Social Media Marketing',
-    note: 'Brand presence, campaign direction, and bringing the filmmaking workspace to creators.',
+    kicker: 'Social Media Marketing · Brand & Campaigns',
+    tagline: 'The voice that keeps the spotlight burning.',
+    note: 'Powering Chithrika’s cultural presence with sharp campaigns, high-impact storytelling, and nonstop social energy that makes every drop, update, and vision impossible to miss.',
+    highlights: 'Brand Presence · Campaign Impact · Creator Culture',
     image: '/assets/aistudio/WhatsApp_Image_2026-12-24_at_11.21.19_AM_f0146ee1.jpeg',
     imageAlt: 'Portrait of Chethan Neelapu, Social Media Marketing for Chithrika',
   },
@@ -134,23 +138,42 @@ export function TeamSection() {
           ))}
         </div>
 
-        {/* Social Media Marketing Team — matching circular portraits */}
-        <RuleDraw className="mt-16" />
+        {/* High-impact spotlight for Marketing & Growth Force */}
+        <RuleDraw className="mt-20" />
 
-        <div className="mt-10 flex flex-col gap-3 sm:flex-row sm:items-baseline sm:justify-between">
-          <h3 className="font-serif text-2xl font-medium text-[#FAF8F4]">
-            Marketing &amp; Community Team
-          </h3>
-          <p className="text-[12.5px] text-[#938C80]">
-            Social Media Marketing
-          </p>
+        <div className="mt-14 grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-end">
+          <div className="lg:col-span-7">
+            <FilmReveal>
+              <p className="text-[12px] font-medium tracking-[0.18em] text-[#C9AC77] uppercase">
+                The Growth &amp; Spotlight Duo
+              </p>
+            </FilmReveal>
+            <FilmReveal delay={0.08}>
+              <h3 className="mt-4 font-serif text-[clamp(2rem,4vw,3.3rem)] font-medium leading-[1.06] text-[#FAF8F4]">
+                The force carrying Chithrika to every screen.
+              </h3>
+            </FilmReveal>
+          </div>
+          <FilmReveal delay={0.14} className="lg:col-span-5">
+            <p className="text-[15px] leading-[1.7] text-[#B8B1A5]">
+              Great software needs unstoppable reach. Nagendra Bonkuri and
+              Chethan Neelapu lead Chithrika&apos;s social presence—turning every
+              feature launch into momentum across the filmmaking community.
+            </p>
+          </FilmReveal>
         </div>
 
-        <div className="mt-8 grid grid-cols-1 gap-6 md:grid-cols-2">
+        <div className="mt-12 grid grid-cols-1 gap-8 md:grid-cols-2 lg:gap-10">
           {MARKETING_TEAM.map((member, idx) => (
-            <FilmReveal key={member.name} delay={idx * 0.08}>
-              <article className="group flex h-full flex-col items-center gap-6 border border-[#25211C] bg-[#0C0B09] p-7 text-center transition-colors duration-300 hover:border-[#C9AC77]/45 sm:flex-row sm:items-center sm:p-8 sm:text-left">
-                <div className="relative h-28 w-28 shrink-0 rounded-full border border-[#C9AC77]/50 bg-[#14120F] p-1.5 shadow-[0_18px_40px_-18px_rgba(0,0,0,0.85)] transition-transform duration-500 ease-out group-hover:scale-[1.03] sm:h-32 sm:w-32">
+            <FilmReveal key={member.name} delay={idx * 0.1}>
+              <article className="group relative flex h-full flex-col items-center overflow-hidden border border-[#C9AC77]/30 bg-gradient-to-b from-[#15120D] via-[#0D0B09] to-[#0A0907] px-7 py-11 text-center shadow-[0_30px_80px_-28px_rgba(0,0,0,0.9)] transition-colors duration-300 hover:border-[#E5CFA0]/70 sm:px-10 sm:py-13">
+                {/* Warm spotlight halo behind each portrait */}
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute left-1/2 top-8 h-56 w-56 -translate-x-1/2 rounded-full bg-[#C9AC77]/16 blur-3xl transition-opacity duration-500 group-hover:opacity-100"
+                />
+
+                <div className="relative h-44 w-44 shrink-0 rounded-full border-2 border-[#C9AC77]/70 bg-[#14120F] p-2 shadow-[0_24px_65px_-16px_rgba(201,172,119,0.28)] transition-transform duration-500 ease-out group-hover:scale-[1.04] sm:h-52 sm:w-52">
                   <div className="h-full w-full overflow-hidden rounded-full bg-[#FFFFFF]">
                     <SafeImage
                       src={member.image}
@@ -161,16 +184,26 @@ export function TeamSection() {
                   </div>
                 </div>
 
-                <div>
-                  <p className="text-[11px] font-medium tracking-[0.14em] text-[#C9AC77] uppercase">
-                    {member.role}
-                  </p>
-                  <h4 className="mt-1 font-serif text-2xl font-medium text-[#FAF8F4]">
-                    {member.name}
-                  </h4>
-                  <p className="mt-2 text-[14px] leading-[1.65] text-[#B8B1A5]">
-                    {member.note}
-                  </p>
+                <p className="relative mt-7 text-[11.5px] font-medium tracking-[0.15em] text-[#E5CFA0] uppercase">
+                  {member.kicker}
+                </p>
+
+                <h4 className="relative mt-2.5 font-serif text-[clamp(2rem,3vw,2.6rem)] font-medium leading-[1.08] text-[#FAF8F4]">
+                  {member.name}
+                </h4>
+
+                <p className="relative mt-3 font-serif text-xl italic text-[#C9AC77]">
+                  “{member.tagline}”
+                </p>
+
+                <p className="relative mt-4 max-w-md text-[14.5px] leading-[1.72] text-[#CFC9BE]">
+                  {member.note}
+                </p>
+
+                <div className="relative mt-auto w-full pt-8">
+                  <div className="border-t border-[#2C261F] pt-5 text-[12px] font-medium tracking-[0.08em] text-[#E5CFA0]/90">
+                    {member.highlights}
+                  </div>
                 </div>
               </article>
             </FilmReveal>
