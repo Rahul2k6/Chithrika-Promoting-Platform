@@ -9,8 +9,10 @@ const FOUNDER_LEADERS = [
     description:
       'Creator of Chithrika — driven to build an accessible, offline-first Android filmmaking workspace for storytellers everywhere.',
     linkedin: 'https://www.linkedin.com/in/medapatirahul4222',
-    image: '/assets/aistudio/image_2d74d474.png',
+    image: '/assets/aistudio/WhatsApp_Image_2026-12-24_at_11.41.58_AM_4b8c00d3.jpeg',
     imageAlt: 'Portrait of Rahul Medapati, Founder and Developer of Chithrika',
+    imageBg: 'bg-[#FFFFFF]',
+    imageFit: 'h-full w-full rounded-full object-cover object-top',
   },
   {
     name: 'Venkat Balguri',
@@ -20,21 +22,25 @@ const FOUNDER_LEADERS = [
     linkedin: 'https://www.linkedin.com/in/venkatbalguri/',
     image: '/assets/aistudio/image_3bb21a34.png',
     imageAlt: 'Portrait of Venkat Balguri, Guidance and Application Tester for Chithrika',
+    imageBg: 'bg-[#191613]',
+    imageFit: 'h-full w-full rounded-full object-contain',
   },
 ] as const;
 
 const MARKETING_TEAM = [
   {
-    initials: 'NG',
-    name: 'Nagendra',
+    name: 'Nagendra Bonkuri',
     role: 'Social Media Marketing',
     note: 'Outreach, community storytelling, and connecting Chithrika with independent filmmakers.',
+    image: '/assets/aistudio/WhatsApp_Image_2026-12-24_at_11.34.55_AM_b405497f.jpeg',
+    imageAlt: 'Portrait of Nagendra Bonkuri, Social Media Marketing for Chithrika',
   },
   {
-    initials: 'CN',
     name: 'Chethan Neelapu',
     role: 'Social Media Marketing',
     note: 'Brand presence, campaign direction, and bringing the filmmaking workspace to creators.',
+    image: '/assets/aistudio/WhatsApp_Image_2026-12-24_at_11.21.19_AM_f0146ee1.jpeg',
+    imageAlt: 'Portrait of Chethan Neelapu, Social Media Marketing for Chithrika',
   },
 ] as const;
 
@@ -82,19 +88,18 @@ export function TeamSection() {
           </figure>
         </FilmReveal>
 
-        {/* Clean, full-image circular portraits — zero awkward cropping or zoom */}
+        {/* Leadership portraits: Rahul Medapati & Venkat Balguri */}
         <div className="mt-14 grid grid-cols-1 gap-8 md:grid-cols-2 lg:gap-10">
           {FOUNDER_LEADERS.map((person, idx) => (
             <FilmReveal key={person.name} delay={idx * 0.08}>
               <article className="group flex h-full flex-col items-center border border-[#25211C] bg-[#0C0B09] px-7 py-10 text-center transition-colors duration-300 hover:border-[#C9AC77]/45 sm:px-10 sm:py-12">
-                {/* Circular portrait frame showing full 1:1 image cleanly */}
                 <div className="relative h-48 w-48 shrink-0 rounded-full border border-[#C9AC77]/50 bg-[#14120F] p-2 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.85)] transition-transform duration-500 ease-out group-hover:scale-[1.02] sm:h-56 sm:w-56">
-                  <div className="h-full w-full overflow-hidden rounded-full bg-[#191613]">
+                  <div className={`h-full w-full overflow-hidden rounded-full ${person.imageBg}`}>
                     <SafeImage
                       src={person.image}
                       alt={person.imageAlt}
                       dark
-                      className="h-full w-full rounded-full object-contain"
+                      className={person.imageFit}
                     />
                   </div>
                 </div>
@@ -129,7 +134,7 @@ export function TeamSection() {
           ))}
         </div>
 
-        {/* Social Media Marketing Team — typographic credits without faces */}
+        {/* Social Media Marketing Team — matching circular portraits */}
         <RuleDraw className="mt-16" />
 
         <div className="mt-10 flex flex-col gap-3 sm:flex-row sm:items-baseline sm:justify-between">
@@ -144,13 +149,18 @@ export function TeamSection() {
         <div className="mt-8 grid grid-cols-1 gap-6 md:grid-cols-2">
           {MARKETING_TEAM.map((member, idx) => (
             <FilmReveal key={member.name} delay={idx * 0.08}>
-              <div className="flex h-full items-start gap-5 border border-[#25211C] bg-[#0C0B09] p-6 transition-colors duration-300 hover:border-[#C9AC77]/40 sm:p-7">
-                <div
-                  aria-hidden="true"
-                  className="flex h-14 w-14 shrink-0 items-center justify-center rounded-full border border-[#C9AC77]/45 bg-[#14120E] font-serif text-lg font-medium tracking-[0.06em] text-[#C9AC77]"
-                >
-                  {member.initials}
+              <article className="group flex h-full flex-col items-center gap-6 border border-[#25211C] bg-[#0C0B09] p-7 text-center transition-colors duration-300 hover:border-[#C9AC77]/45 sm:flex-row sm:items-center sm:p-8 sm:text-left">
+                <div className="relative h-28 w-28 shrink-0 rounded-full border border-[#C9AC77]/50 bg-[#14120F] p-1.5 shadow-[0_18px_40px_-18px_rgba(0,0,0,0.85)] transition-transform duration-500 ease-out group-hover:scale-[1.03] sm:h-32 sm:w-32">
+                  <div className="h-full w-full overflow-hidden rounded-full bg-[#FFFFFF]">
+                    <SafeImage
+                      src={member.image}
+                      alt={member.imageAlt}
+                      dark
+                      className="h-full w-full rounded-full object-cover object-top"
+                    />
+                  </div>
                 </div>
+
                 <div>
                   <p className="text-[11px] font-medium tracking-[0.14em] text-[#C9AC77] uppercase">
                     {member.role}
@@ -162,7 +172,7 @@ export function TeamSection() {
                     {member.note}
                   </p>
                 </div>
-              </div>
+              </article>
             </FilmReveal>
           ))}
         </div>
