@@ -8,6 +8,7 @@ import {
 } from './components/CreatorsAndOffline';
 import { DownloadSection } from './components/DownloadSection';
 import { Footer } from './components/Footer';
+import { GoldenButterfliesFX } from './components/GoldenButterfliesFX';
 import { HeroSection } from './components/HeroSection';
 import { IntroSection } from './components/IntroSection';
 import { JourneySection } from './components/JourneySection';
@@ -39,6 +40,7 @@ export default function App() {
     <MotionConfig reducedMotion="user">
       <div className="min-h-screen bg-[#070605] text-[#F5F2EC]">
         <ScrollProgressRail />
+        <GoldenButterfliesFX />
         <Navbar />
         <main>
           <IntroSection />

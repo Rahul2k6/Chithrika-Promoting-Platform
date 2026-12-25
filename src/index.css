@@ -212,6 +212,37 @@
   animation: shimmer-sweep 4.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
 }
 
+/* Soft 3D butterfly wing-flapping & trailing dust sparkle keyframes */
+@keyframes bf-flap-left {
+  0%, 100% { transform: scaleX(1); }
+  50% { transform: scaleX(0.32); }
+}
+
+@keyframes bf-flap-right {
+  0%, 100% { transform: scaleX(1); }
+  50% { transform: scaleX(0.32); }
+}
+
+@keyframes bf-sparkle {
+  0% { opacity: 0; transform: translate3d(0, 0, 0) scale(0.4); }
+  35% { opacity: 0.95; transform: translate3d(-4px, -4px, 0) scale(1.1); }
+  100% { opacity: 0; transform: translate3d(-16px, 8px, 0) scale(0.2); }
+}
+
+.butterfly-wing-left {
+  animation: bf-flap-left 0.4s ease-in-out infinite;
+  transform-origin: 32px 26px;
+}
+
+.butterfly-wing-right {
+  animation: bf-flap-right 0.4s ease-in-out infinite;
+  transform-origin: 32px 26px;
+}
+
+.butterfly-sparkle {
+  animation: bf-sparkle 1.35s ease-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
@@ -225,7 +256,10 @@
   .download-halo,
   .live-playhead,
   .live-eq-bar,
-  .cta-sheen-auto::after {
+  .cta-sheen-auto::after,
+  .butterfly-wing-left,
+  .butterfly-wing-right,
+  .butterfly-sparkle {
     animation: none !important;
   }
 }
