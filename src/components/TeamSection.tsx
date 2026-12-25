@@ -264,14 +264,14 @@ function MemberSpotlightCard({
 }) {
   return (
     <FilmReveal delay={delay}>
-      <article className="group relative flex h-full flex-col items-center overflow-hidden border border-[#C9AC77]/30 bg-gradient-to-b from-[#15120D] via-[#0D0B09] to-[#0A0907] px-7 py-11 text-center shadow-[0_30px_80px_-28px_rgba(0,0,0,0.9)] transition-colors duration-300 hover:border-[#E5CFA0]/75 sm:px-10 sm:py-12">
+      <article className="group relative flex h-full flex-col items-center overflow-hidden border border-[#C9AC77]/30 bg-gradient-to-b from-[#15120D] via-[#0D0B09] to-[#0A0907] px-5 py-9 text-center shadow-[0_30px_80px_-28px_rgba(0,0,0,0.9)] transition-colors duration-300 hover:border-[#E5CFA0]/75 sm:px-10 sm:py-12">
         {/* Warm spotlight halo behind portrait */}
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute left-1/2 top-7 h-56 w-56 -translate-x-1/2 rounded-full bg-[#C9AC77]/16 blur-3xl transition-opacity duration-500 group-hover:opacity-100"
+          className="pointer-events-none absolute left-1/2 top-7 h-48 w-48 -translate-x-1/2 rounded-full bg-[#C9AC77]/16 blur-3xl transition-opacity duration-500 group-hover:opacity-100 sm:h-56 sm:w-56"
         />
 
-        <div className="relative h-48 w-48 shrink-0 rounded-full border-2 border-[#C9AC77]/70 bg-[#14120F] p-2 shadow-[0_24px_65px_-16px_rgba(201,172,119,0.28)] transition-transform duration-500 ease-out group-hover:scale-[1.03] sm:h-52 sm:w-52">
+        <div className="relative h-40 w-40 shrink-0 rounded-full border-2 border-[#C9AC77]/70 bg-[#14120F] p-1.5 shadow-[0_24px_65px_-16px_rgba(201,172,119,0.28)] transition-transform duration-500 ease-out group-hover:scale-[1.03] sm:h-52 sm:w-52 sm:p-2">
           <div className={`h-full w-full overflow-hidden rounded-full ${member.imageBg}`}>
             <SafeImage
               src={member.image}
@@ -517,7 +517,7 @@ export function TeamSection() {
                 </button>
 
                 {/* Header with portrait + editorial name */}
-                <div className="flex flex-col items-center gap-6 pr-8 text-center sm:flex-row sm:items-center sm:text-left">
+                <div className="flex flex-col items-center gap-5 pt-2 text-center sm:flex-row sm:items-center sm:gap-6 sm:pr-8 sm:pt-0 sm:text-left">
                   <div className="h-24 w-24 shrink-0 rounded-full border-2 border-[#C9AC77]/75 bg-[#14120F] p-1 shadow-[0_14px_40px_-10px_rgba(201,172,119,0.35)] sm:h-28 sm:w-28">
                     <div className={`h-full w-full overflow-hidden rounded-full ${selected.imageBg}`}>
                       <SafeImage

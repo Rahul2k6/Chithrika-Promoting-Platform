@@ -83,13 +83,80 @@
 
 /* Slow cinematic live ken burns drift */
 @keyframes live-ken-burns {
-  0% { transform: scale(1.03) translate3d(0, 0, 0); }
-  50% { transform: scale(1.09) translate3d(-1.2%, -0.8%, 0); }
-  100% { transform: scale(1.03) translate3d(0, 0, 0); }
+  0% { transform: scale(1.04) translate3d(0, 0, 0); }
+  50% { transform: scale(1.11) translate3d(-1.4%, -0.8%, 0); }
+  100% { transform: scale(1.04) translate3d(0, 0, 0); }
 }
 
 .live-ken-burns {
-  animation: live-ken-burns 22s infinite ease-in-out;
+  animation: live-ken-burns 20s infinite ease-in-out;
+  will-change: transform;
+}
+
+/* Video-style alternating showreel camera movements */
+@keyframes reel-dolly-in {
+  0% { transform: scale(1.04) translate3d(-1.2%, 0.6%, 0); }
+  100% { transform: scale(1.16) translate3d(1.2%, -0.8%, 0); }
+}
+
+@keyframes reel-pan-left {
+  0% { transform: scale(1.14) translate3d(2%, -0.4%, 0); }
+  100% { transform: scale(1.06) translate3d(-2%, 0.6%, 0); }
+}
+
+@keyframes reel-dolly-out {
+  0% { transform: scale(1.17) translate3d(-0.8%, -1%, 0); }
+  100% { transform: scale(1.04) translate3d(1%, 0.8%, 0); }
+}
+
+.reel-motion-0 {
+  animation: reel-dolly-in 9s ease-out forwards;
+  will-change: transform;
+}
+
+.reel-motion-1 {
+  animation: reel-pan-left 9s ease-out forwards;
+  will-change: transform;
+}
+
+.reel-motion-2 {
+  animation: reel-dolly-out 9s ease-out forwards;
+  will-change: transform;
+}
+
+/* Soft horizontal anamorphic lens light sweep */
+@keyframes anamorphic-sweep {
+  0% { transform: translate3d(-115%, 0, 0) skewX(-16deg); opacity: 0; }
+  20% { opacity: 0.7; }
+  55% { opacity: 0.45; }
+  100% { transform: translate3d(145%, 0, 0) skewX(-16deg); opacity: 0; }
+}
+
+.anamorphic-sweep {
+  animation: anamorphic-sweep 11s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+/* Subtle floating motion for hardware showcase */
+@keyframes cinema-float {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  50% { transform: translate3d(0, -10px, 0); }
+}
+
+.cinema-float {
+  animation: cinema-float 6.5s ease-in-out infinite;
+  will-change: transform;
+}
+
+/* Soft compositor glow halo for primary Download CTAs */
+@keyframes download-halo {
+  0%, 100% { opacity: 0.45; transform: scale(0.96); }
+  50% { opacity: 0.9; transform: scale(1.06); }
+}
+
+.download-halo {
+  animation: download-halo 3.2s ease-in-out infinite;
+  will-change: transform, opacity;
 }
 
 /* Live playhead sweeping animation */
@@ -124,13 +191,25 @@
   position: absolute;
   inset: 0;
   width: 45%;
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.28), transparent);
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.34), transparent);
   transform: translateX(-120%) skewX(-18deg);
   pointer-events: none;
 }
 
 .cta-sheen:hover::after {
-  animation: shimmer-sweep 0.75s cubic-bezier(0.16, 1, 0.3, 1);
+  animation: shimmer-sweep 0.72s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Continuous gentle sheen for highlighted Download buttons */
+.cta-sheen-auto::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 40%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.32), transparent);
+  transform: translateX(-120%) skewX(-18deg);
+  pointer-events: none;
+  animation: shimmer-sweep 4.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -138,8 +217,15 @@
     scroll-behavior: auto;
   }
   .live-ken-burns,
+  .reel-motion-0,
+  .reel-motion-1,
+  .reel-motion-2,
+  .anamorphic-sweep,
+  .cinema-float,
+  .download-halo,
   .live-playhead,
-  .live-eq-bar {
+  .live-eq-bar,
+  .cta-sheen-auto::after {
     animation: none !important;
   }
 }

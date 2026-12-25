@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from 'framer-motion';
-import { Menu, X } from 'lucide-react';
+import { Download, Menu, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { RELEASE_CONFIG } from '../config/release';
 import { CINEMA_EASE } from './MotionPrimitives';
 
 const NAV_LINKS = [
@@ -76,13 +77,16 @@ export function Navbar() {
             ))}
           </nav>
 
-          {/* Zone 3: 1 primary action */}
+          {/* Zone 3: 1 highlighted primary download action */}
           <div className="flex shrink-0 items-center gap-3">
             <a
-              href="#download"
-              className="cta-sheen relative hidden shrink-0 overflow-hidden whitespace-nowrap bg-[#C9AC77] px-5 py-2 text-[12px] font-semibold tracking-[0.06em] text-[#070605] transition-colors duration-200 hover:bg-[#E5CFA0] md:inline-flex"
+              href={RELEASE_CONFIG.apkUrl}
+              download={RELEASE_CONFIG.apkFilename}
+              rel="noopener noreferrer"
+              className="cta-sheen-auto relative hidden shrink-0 items-center gap-2 overflow-hidden whitespace-nowrap bg-[#C9AC77] px-5 py-2 text-[12px] font-semibold tracking-[0.06em] text-[#070605] shadow-[0_0_24px_rgba(201,172,119,0.32)] transition-colors duration-200 hover:bg-[#E5CFA0] md:inline-flex"
             >
-              Download
+              <Download className="h-3.5 w-3.5 stroke-[2]" aria-hidden="true" />
+              Download APK
             </a>
             <button
               type="button"
@@ -122,11 +126,14 @@ export function Navbar() {
                 </a>
               ))}
               <a
-                href="#download"
+                href={RELEASE_CONFIG.apkUrl}
+                download={RELEASE_CONFIG.apkFilename}
+                rel="noopener noreferrer"
                 onClick={handleNavClick}
-                className="mt-6 inline-flex h-12 w-full items-center justify-center bg-[#C9AC77] px-6 text-sm font-semibold tracking-[0.06em] text-[#070605] transition-colors hover:bg-[#E5CFA0]"
+                className="mt-6 inline-flex h-12 w-full items-center justify-center gap-2 bg-[#C9AC77] px-6 text-sm font-semibold tracking-[0.06em] text-[#070605] transition-colors hover:bg-[#E5CFA0]"
               >
-                Download for Android
+                <Download className="h-4 w-4 stroke-[2]" aria-hidden="true" />
+                Download APK ({RELEASE_CONFIG.version})
               </a>
             </nav>
           </motion.div>

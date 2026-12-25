@@ -1,58 +1,82 @@
-import {
-  CREATOR_AUDIENCES,
-  MEDIA_ASSETS,
-  OFFLINE_CAPABILITY_MATRIX,
-} from '../data/studioData';
-import { FilmReveal, RuleDraw } from './MotionPrimitives';
+import { MEDIA_ASSETS } from '../data/studioData';
+import { FilmReveal } from './MotionPrimitives';
 import { SafeImage } from './SafeImage';
+
+const CREATOR_CARDS = [
+  {
+    index: '01',
+    role: 'Indie Filmmakers',
+    line: 'A whole production desk in one bag.',
+    image: MEDIA_ASSETS.screenplay,
+    alt: 'Screenplay manuscript in warm natural light',
+  },
+  {
+    index: '02',
+    role: 'Film Students',
+    line: 'Learn cinema from script to multicam.',
+    image: MEDIA_ASSETS.storyboard,
+    alt: 'Storyboard sketches beside director viewfinder',
+  },
+  {
+    index: '03',
+    role: 'Production Crews',
+    line: 'Every camera aligned on location.',
+    image: MEDIA_ASSETS.cameraRig,
+    alt: 'Cinema camera rig on set',
+  },
+] as const;
+
+const OFFLINE_ITEMS = [
+  'Screenplay Studio',
+  'Storyboards & Pitch Decks',
+  'Budgets & PDF Exports',
+  'Local Master Capture',
+  'CineLink LAN / Hotspot',
+] as const;
+
+const ONLINE_ITEMS = [
+  'Optional Gemini AI',
+  'WebRTC Remote Relay',
+] as const;
 
 export function CreatorsSection() {
   return (
     <section
       id="creators"
-      className="border-t border-[#201C17] bg-[#0B0A08] py-24 text-[#F5F2EC] sm:py-32"
+      className="border-t border-[#201C17] bg-[#0B0A08] py-20 text-[#F5F2EC] sm:py-24"
     >
       <div className="mx-auto max-w-[1320px] px-6 lg:px-12">
-        <div className="max-w-3xl">
-          <FilmReveal>
-            <p className="text-[12px] font-medium tracking-[0.16em] text-[#C9AC77] uppercase">
-              Designed for Creators
-            </p>
-          </FilmReveal>
-          <FilmReveal delay={0.08}>
-            <h2 className="mt-5 font-serif text-[clamp(2.25rem,4.6vw,3.9rem)] font-medium leading-[1.04] text-[#FAF8F4]">
-              Made for the people who make films.
-            </h2>
-          </FilmReveal>
-        </div>
+        <FilmReveal>
+          <p className="font-mono text-[11.5px] tracking-[0.2em] text-[#C9AC77] uppercase">
+            Built For
+          </p>
+          <h2 className="mt-4 font-serif text-[clamp(2.25rem,4.5vw,3.75rem)] font-medium leading-[1.04] text-[#FAF8F4]">
+            Every kind of filmmaker.
+          </h2>
+        </FilmReveal>
 
-        <RuleDraw className="mt-14" />
-
-        <div className="divide-y divide-[#25211C]">
-          {CREATOR_AUDIENCES.map((audience, idx) => (
-            <FilmReveal key={audience.index} delay={idx * 0.06}>
-              <div className="grid grid-cols-1 gap-6 py-12 lg:grid-cols-12 lg:items-baseline lg:gap-10">
-                <div className="flex items-baseline gap-4 lg:col-span-4">
-                  <span className="font-mono text-[12px] tabular text-[#C9AC77]">
-                    {audience.index}
+        <div className="mt-10 grid grid-cols-1 gap-5 md:grid-cols-3">
+          {CREATOR_CARDS.map((card, idx) => (
+            <FilmReveal key={card.index} delay={idx * 0.08}>
+              <div className="group relative flex aspect-[4/3] w-full flex-col justify-end overflow-hidden border border-[#25211C] bg-[#12100D]">
+                <div className="live-ken-burns absolute inset-0">
+                  <SafeImage
+                    src={card.image}
+                    alt={card.alt}
+                    dark
+                    className="h-full w-full object-cover opacity-72 transition-opacity duration-500 group-hover:opacity-95"
+                  />
+                </div>
+                <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#070605]/92 via-[#070605]/35 to-transparent" />
+                <div className="relative z-10 p-6">
+                  <span className="font-mono text-[11px] tabular text-[#C9AC77]">
+                    {card.index}
                   </span>
-                  <h3 className="font-serif text-[30px] font-medium leading-[1.12] text-[#FAF8F4]">
-                    {audience.role}
+                  <h3 className="mt-1 font-serif text-[28px] font-medium leading-tight text-[#FAF8F4]">
+                    {card.role}
                   </h3>
-                </div>
-
-                <div className="lg:col-span-5">
-                  <p className="font-serif text-xl italic text-[#E5CFA0]">
-                    {audience.headline}
-                  </p>
-                  <p className="mt-3 text-[15px] leading-[1.7] text-[#C8C1B4]">
-                    {audience.description}
-                  </p>
-                </div>
-
-                <div className="lg:col-span-3 lg:text-right">
-                  <p className="text-[12.5px] tracking-wide text-[#938C80]">
-                    {audience.focus}
+                  <p className="mt-1 text-[13.5px] text-[#CFC9BE]">
+                    {card.line}
                   </p>
                 </div>
               </div>
@@ -68,89 +92,71 @@ export function OfflinePhilosophySection() {
   return (
     <section
       id="philosophy"
-      className="border-t border-[#201C17] bg-[#070605] py-24 text-[#F5F2EC] sm:py-32"
+      className="relative overflow-hidden border-t border-[#201C17] bg-[#070605] py-24 text-[#F5F2EC] sm:py-28"
     >
-      <div className="mx-auto max-w-[1320px] px-6 lg:px-12">
-        <div className="grid grid-cols-1 items-center gap-12 lg:grid-cols-12 lg:gap-16">
-          <div className="lg:col-span-6">
-            <FilmReveal>
-              <p className="text-[12px] font-medium tracking-[0.16em] text-[#C9AC77] uppercase">
-                Offline-First Philosophy
-              </p>
-            </FilmReveal>
-            <FilmReveal delay={0.08}>
-              <h2 className="mt-5 font-serif text-[clamp(2.2rem,4.4vw,3.7rem)] font-medium leading-[1.06] text-[#FAF8F4]">
-                Your creativity shouldn&apos;t need an internet connection.
-              </h2>
-            </FilmReveal>
-            <FilmReveal delay={0.14}>
-              <p className="mt-6 text-[16px] leading-[1.72] text-[#C8C1B4]">
-                Soundstages have concrete walls. Location shoots sit far from
-                cell towers. Chithrika stores your writing, boards, plans, PDF
-                exports, and local master recordings directly on the device — so
-                the work continues uninterrupted.
-              </p>
-            </FilmReveal>
-            <FilmReveal delay={0.2}>
-              <p className="mt-4 text-[15px] leading-[1.7] text-[#B8B1A5]">
-                When you choose to connect, optional Gemini AI assistance and
-                CineLink&apos;s secondary WebRTC relay are ready to support you.
-                Not every AI capability operates offline, and Chithrika never
-                forces a cloud connection to keep your film moving forward.
-              </p>
-            </FilmReveal>
-          </div>
+      {/* Full-bleed atmospheric slow-moving mountain location backdrop */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 overflow-hidden"
+      >
+        <div className="live-ken-burns h-full w-full">
+          <SafeImage
+            src={MEDIA_ASSETS.offlineFilmmaker}
+            alt="Filmmaker working offline in a remote mountain landscape"
+            dark
+            className="h-full w-full object-cover opacity-35"
+          />
+        </div>
+        <div className="absolute inset-0 bg-gradient-to-r from-[#070605]/92 via-[#070605]/72 to-[#070605]/92" />
+      </div>
 
-          <FilmReveal delay={0.16} className="lg:col-span-6">
-            <div className="relative overflow-hidden border border-[#25211C] bg-[#12100D]">
-              <div className="live-ken-burns">
-                <SafeImage
-                  src={MEDIA_ASSETS.offlineFilmmaker}
-                  alt="Independent filmmaker working calmly in a remote mountain landscape at golden hour"
-                  dark
-                  className="aspect-[16/10] w-full object-cover opacity-90"
-                />
-              </div>
-              <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#070605]/55 via-transparent to-transparent" />
-            </div>
-            <p className="mt-3 text-[12px] text-[#938C80]">
-              Built for remote locations, rehearsal rooms, and quiet mornings before call time.
+      <div className="relative z-10 mx-auto grid max-w-[1320px] grid-cols-1 items-center gap-12 px-6 lg:grid-cols-12 lg:px-12">
+        <div className="lg:col-span-6">
+          <FilmReveal>
+            <p className="font-mono text-[11.5px] tracking-[0.2em] text-[#C9AC77] uppercase">
+              Offline-First
             </p>
+            <h2 className="mt-4 font-serif text-[clamp(2.5rem,5vw,4.35rem)] font-medium leading-[1.02] text-[#FAF8F4]">
+              No signal.
+              <br />
+              <span className="italic text-[#C9AC77]">Still rolling.</span>
+            </h2>
           </FilmReveal>
         </div>
 
-        {/* Transparent offline vs internet matrix */}
-        <FilmReveal delay={0.12} className="mt-16">
-          <div className="overflow-x-auto border-t border-[#C9AC77]/45">
-            <table className="w-full min-w-[580px] border-collapse text-left">
-              <thead>
-                <tr className="border-b border-[#25211C] text-[11.5px] font-medium tracking-[0.12em] text-[#938C80] uppercase">
-                  <th className="py-4 pr-6 font-medium">Workflow</th>
-                  <th className="py-4 pr-6 font-medium">Connectivity</th>
-                  <th className="py-4 font-medium">Details</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#25211C] text-[14.5px]">
-                {OFFLINE_CAPABILITY_MATRIX.map((row) => {
-                  const requiresNet = row.offline === 'Requires internet';
-                  return (
-                    <tr key={row.capability}>
-                      <td className="py-4 pr-6 font-medium text-[#FAF8F4]">
-                        {row.capability}
-                      </td>
-                      <td
-                        className={`py-4 pr-6 text-[13px] font-medium whitespace-nowrap ${
-                          requiresNet ? 'text-[#9ECBFF]' : 'text-[#C9AC77]'
-                        }`}
-                      >
-                        {row.offline}
-                      </td>
-                      <td className="py-4 text-[#B8B1A5]">{row.notes}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+        <FilmReveal delay={0.12} className="lg:col-span-6">
+          <div className="grid grid-cols-1 gap-8 border border-white/12 bg-[#0B0A08]/78 p-7 backdrop-blur-xl sm:grid-cols-2 sm:p-9">
+            <div>
+              <p className="font-mono text-[11px] tracking-[0.16em] text-[#C9AC77] uppercase">
+                Works Offline
+              </p>
+              <ul className="mt-5 divide-y divide-[#25211C]">
+                {OFFLINE_ITEMS.map((item) => (
+                  <li
+                    key={item}
+                    className="py-3 font-serif text-[20px] font-medium text-[#FAF8F4]"
+                  >
+                    {item}
+                  </li>
+                ))}
+              </ul>
+            </div>
+
+            <div>
+              <p className="font-mono text-[11px] tracking-[0.16em] text-[#9ECBFF] uppercase">
+                Optional Online
+              </p>
+              <ul className="mt-5 divide-y divide-[#25211C]">
+                {ONLINE_ITEMS.map((item) => (
+                  <li
+                    key={item}
+                    className="py-3 font-serif text-[20px] font-medium text-[#DCEEFF]"
+                  >
+                    {item}
+                  </li>
+                ))}
+              </ul>
+            </div>
           </div>
         </FilmReveal>
       </div>

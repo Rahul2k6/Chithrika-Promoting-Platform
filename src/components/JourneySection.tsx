@@ -11,22 +11,28 @@ import { LiveTimecode } from './LiveTimecode';
 import { CINEMA_EASE, FilmReveal } from './MotionPrimitives';
 import { SafeImage } from './SafeImage';
 
+const SHORT_TITLES: Record<string, string> = {
+  '01': 'Structured scenes. Live formatting.',
+  '02': 'Frames ready before the lens rolls.',
+  '03': 'Lookbooks, budgets, and PDF binders.',
+  '04': 'Live monitoring over local LAN.',
+  '05': 'Synchronized multicam cutting.',
+};
+
 const PLAN_SLIDES = [
   {
     id: 'lookbook',
     label: 'Lookbook',
     title: 'Visual Lookbook',
-    meta: 'Slide 01 / 03',
-    caption: 'Tone frames, lighting palette, and director’s visual statement.',
+    meta: '01 / 03',
     image: MEDIA_ASSETS.pitchDeck,
     alt: 'Open film pitch deck lookbook on dark table with warm lighting',
   },
   {
     id: 'budget',
     label: 'Budget',
-    title: 'Production Budget',
-    meta: 'Slide 02 / 03',
-    caption: 'Organized department schedules, call sheets, and gear planning.',
+    title: 'Department Budget',
+    meta: '02 / 03',
     image: MEDIA_ASSETS.budgetPlan,
     alt: 'Film production slate and printed schedule sheets',
   },
@@ -34,8 +40,7 @@ const PLAN_SLIDES = [
     id: 'packet',
     label: 'PDF',
     title: 'Export Packet',
-    meta: 'Slide 03 / 03',
-    caption: 'Clean printable PDF binders ready for cast, crew, and investors.',
+    meta: '03 / 03',
     image: MEDIA_ASSETS.pdfExport,
     alt: 'Printed screenplay binder and tablet on dark stone',
   },
@@ -53,33 +58,32 @@ function PitchInteractivePlate() {
       <AnimatePresence mode="wait">
         <motion.div
           key={active.id}
-          initial={{ opacity: 0.3, scale: 1.03 }}
+          initial={{ opacity: 0.25, scale: 1.05 }}
           animate={{ opacity: 1, scale: 1 }}
-          exit={{ opacity: 0.25, scale: 0.99 }}
-          transition={{ duration: 0.32, ease: CINEMA_EASE }}
+          exit={{ opacity: 0.2, scale: 0.99 }}
+          transition={{ duration: 0.36, ease: CINEMA_EASE }}
           className="absolute inset-0"
         >
-          <SafeImage
-            src={active.image}
-            alt={active.alt}
-            dark
-            className="h-full w-full object-cover"
-          />
+          <div className="live-ken-burns h-full w-full">
+            <SafeImage
+              src={active.image}
+              alt={active.alt}
+              dark
+              className="h-full w-full object-cover"
+            />
+          </div>
         </motion.div>
       </AnimatePresence>
 
-      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#070605]/92 via-[#070605]/25 to-[#070605]/55" />
+      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#070605]/88 via-[#070605]/18 to-[#070605]/55" />
 
-      {/* Interactive slide switcher bar */}
       <div className="relative z-10 flex items-center justify-between gap-2 p-4">
         <div className="flex items-center gap-1 border border-white/15 bg-[#070605]/70 p-1 backdrop-blur-md">
           {PLAN_SLIDES.map((s, idx) => (
             <button
               key={s.id}
               type="button"
-              onClick={() => {
-                setSlideIdx(idx);
-              }}
+              onClick={() => setSlideIdx(idx)}
               className={`px-2.5 py-1 font-mono text-[10px] font-medium transition-colors ${
                 idx === slideIdx
                   ? 'bg-[#C9AC77] text-[#070605]'
@@ -95,13 +99,9 @@ function PitchInteractivePlate() {
         </span>
       </div>
 
-      {/* Slide caption footer */}
-      <div className="relative z-10 mt-auto p-4 pt-0">
-        <p className="font-serif text-xl font-medium text-[#FAF8F4]">
+      <div className="relative z-10 mt-auto p-4">
+        <p className="font-serif text-2xl font-medium text-[#FAF8F4]">
           {active.title}
-        </p>
-        <p className="mt-0.5 text-[11.5px] leading-relaxed text-[#CFC9BE]">
-          {active.caption}
         </p>
       </div>
     </div>
@@ -147,10 +147,10 @@ function ProduceInteractivePlate() {
       <AnimatePresence mode="wait">
         <motion.div
           key={feed.id}
-          initial={{ opacity: 0.35, filter: 'contrast(1.35)' }}
+          initial={{ opacity: 0.3, filter: 'contrast(1.35)' }}
           animate={{ opacity: 1, filter: 'contrast(1)' }}
-          exit={{ opacity: 0.25 }}
-          transition={{ duration: 0.24, ease: CINEMA_EASE }}
+          exit={{ opacity: 0.2 }}
+          transition={{ duration: 0.26, ease: CINEMA_EASE }}
           className="absolute inset-0"
         >
           <div className="live-ken-burns h-full w-full">
@@ -167,9 +167,8 @@ function ProduceInteractivePlate() {
       <div className="scanlines pointer-events-none absolute inset-0 opacity-30" />
       <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#070605]/88 via-transparent to-[#070605]/60" />
 
-      {/* Live viewfinder corners */}
-      <span className="pointer-events-none absolute left-3 top-3 h-3 w-3 border-l border-t border-[#C9AC77]/80" />
-      <span className="pointer-events-none absolute right-3 top-3 h-3 w-3 border-r border-t border-[#C9AC77]/80" />
+      <span className="pointer-events-none absolute left-3 top-3 h-3.5 w-3.5 border-l border-t border-[#C9AC77]/80" />
+      <span className="pointer-events-none absolute right-3 top-3 h-3.5 w-3.5 border-r border-t border-[#C9AC77]/80" />
 
       <div className="relative z-10 flex items-center justify-between p-4">
         <div className="flex items-center gap-1 border border-white/15 bg-[#070605]/70 p-1 backdrop-blur-md">
@@ -177,9 +176,7 @@ function ProduceInteractivePlate() {
             <button
               key={f.id}
               type="button"
-              onClick={() => {
-                setFeedIdx(idx);
-              }}
+              onClick={() => setFeedIdx(idx)}
               className={`px-2.5 py-1 font-mono text-[10px] font-medium transition-colors ${
                 idx === feedIdx
                   ? 'bg-[#C9AC77] text-[#070605]'
@@ -196,15 +193,10 @@ function ProduceInteractivePlate() {
       </div>
 
       <div className="relative z-10 mt-auto flex items-end justify-between p-4">
-        <div>
-          <p className="font-mono text-[10px] text-[#C9AC77]">
-            CineLink LAN · Local Master
-          </p>
-          <p className="font-serif text-lg text-[#FAF8F4]">
-            {feed.label} — {feed.lens}
-          </p>
-        </div>
-        <span className="font-mono text-[10px] text-[#C8C1B4]">LIVE VIEW</span>
+        <p className="font-serif text-xl text-[#FAF8F4]">
+          {feed.label} · {feed.lens}
+        </p>
+        <span className="font-mono text-[10px] text-[#C9AC77]">LAN LIVE</span>
       </div>
     </div>
   );
@@ -243,7 +235,6 @@ function MulticamVisualPlate() {
       className="relative flex aspect-[4/3] w-full flex-col justify-between overflow-hidden border border-[#25211C] bg-[#0B0A09] p-4 text-[#F5F2EC]"
       onClick={(e) => e.stopPropagation()}
     >
-      {/* Active synchronized monitor window with real photography */}
       <div className="relative flex-1 overflow-hidden border border-[#25211C] bg-[#14120F]">
         <AnimatePresence mode="wait">
           <motion.div
@@ -254,12 +245,14 @@ function MulticamVisualPlate() {
             transition={{ duration: 0.22 }}
             className="h-full w-full"
           >
-            <SafeImage
-              src={track.image}
-              alt={track.alt}
-              dark
-              className="h-full w-full object-cover"
-            />
+            <div className="live-ken-burns h-full w-full">
+              <SafeImage
+                src={track.image}
+                alt={track.alt}
+                dark
+                className="h-full w-full object-cover"
+              />
+            </div>
           </motion.div>
         </AnimatePresence>
         <div className="scanlines pointer-events-none absolute inset-0 opacity-25" />
@@ -270,7 +263,6 @@ function MulticamVisualPlate() {
         </div>
       </div>
 
-      {/* Interactive multicam timeline tracks + live sweeping playhead */}
       <div className="relative mt-3 space-y-2 pt-1">
         <div className="pointer-events-none absolute inset-y-0 left-0 right-0 z-10 overflow-hidden">
           <div className="live-playhead h-full w-px bg-[#DCEEFF]/90 shadow-[0_0_10px_rgba(220,238,255,0.85)]" />
@@ -281,9 +273,7 @@ function MulticamVisualPlate() {
             <button
               key={item.id}
               type="button"
-              onClick={() => {
-                setActiveTrack(idx);
-              }}
+              onClick={() => setActiveTrack(idx)}
               className="block w-full text-left"
             >
               <div className="flex items-center justify-between text-[10px]">
@@ -291,7 +281,7 @@ function MulticamVisualPlate() {
                   {item.track}
                 </span>
                 <span className="font-mono text-[9.5px] text-[#706A60]">
-                  {isSelected ? 'Active Cut' : 'Select'}
+                  {isSelected ? 'Active Cut' : 'Cut'}
                 </span>
               </div>
               <div
@@ -330,10 +320,10 @@ function StageVisual({ stage }: { stage: JourneyStage }) {
           src={stage.image ?? ''}
           alt={stage.imageAlt ?? stage.phase}
           dark
-          className="h-full w-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.04]"
+          className="h-full w-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.05]"
         />
       </div>
-      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#070605]/45 via-transparent to-transparent" />
+      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#070605]/50 via-transparent to-transparent" />
       <div className="scanlines pointer-events-none absolute inset-0 opacity-20" />
     </div>
   );
@@ -380,19 +370,19 @@ export function JourneySection() {
   return (
     <section
       id="journey"
-      className="border-t border-[#201C17] bg-[#070605] py-24 text-[#F5F2EC] sm:py-32"
+      className="border-t border-[#201C17] bg-[#070605] py-24 text-[#F5F2EC] sm:py-28"
     >
       <div className="mx-auto max-w-[1320px] px-6 lg:px-12">
-        <div className="flex flex-col justify-between gap-8 lg:flex-row lg:items-end">
-          <div className="max-w-2xl">
+        <div className="flex flex-col justify-between gap-6 sm:flex-row sm:items-end">
+          <div>
             <FilmReveal>
-              <p className="text-[12px] font-medium tracking-[0.16em] text-[#C9AC77] uppercase">
-                The Filmmaking Journey
+              <p className="font-mono text-[11.5px] tracking-[0.2em] text-[#C9AC77] uppercase">
+                The Reel
               </p>
             </FilmReveal>
             <FilmReveal delay={0.08}>
-              <h2 className="mt-5 font-serif text-[clamp(2.25rem,4.6vw,3.9rem)] font-medium leading-[1.04] text-[#FAF8F4]">
-                From an idea to the big screen.
+              <h2 className="mt-4 font-serif text-[clamp(2.35rem,4.8vw,4rem)] font-medium leading-[1.02] text-[#FAF8F4]">
+                Idea to final cut.
               </h2>
             </FilmReveal>
           </div>
@@ -403,7 +393,7 @@ export function JourneySection() {
               aria-label="Previous stage"
               disabled={activeIndex === 0}
               onClick={() => scrollToStage(activeIndex - 1)}
-              className="inline-flex h-11 w-11 items-center justify-center border border-[#2F2A23] text-[#F5F2EC] transition-colors hover:border-[#C9AC77] hover:bg-[#C9AC77] hover:text-[#070605] disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:border-[#2F2A23] disabled:hover:bg-transparent disabled:hover:text-[#F5F2EC]"
+              className="inline-flex h-11 w-11 items-center justify-center border border-[#2F2A23] text-[#F5F2EC] transition-colors hover:border-[#C9AC77] hover:bg-[#C9AC77] hover:text-[#070605] disabled:cursor-not-allowed disabled:opacity-35"
             >
               <ArrowLeft className="h-4 w-4 stroke-[1.5]" />
             </button>
@@ -412,7 +402,7 @@ export function JourneySection() {
               aria-label="Next stage"
               disabled={activeIndex === JOURNEY_STAGES.length - 1}
               onClick={() => scrollToStage(activeIndex + 1)}
-              className="inline-flex h-11 w-11 items-center justify-center border border-[#2F2A23] text-[#F5F2EC] transition-colors hover:border-[#C9AC77] hover:bg-[#C9AC77] hover:text-[#070605] disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:border-[#2F2A23] disabled:hover:bg-transparent disabled:hover:text-[#F5F2EC]"
+              className="inline-flex h-11 w-11 items-center justify-center border border-[#2F2A23] text-[#F5F2EC] transition-colors hover:border-[#C9AC77] hover:bg-[#C9AC77] hover:text-[#070605] disabled:cursor-not-allowed disabled:opacity-35"
             >
               <ArrowRight className="h-4 w-4 stroke-[1.5]" />
             </button>
@@ -423,7 +413,7 @@ export function JourneySection() {
         <div
           role="tablist"
           aria-label="Filmmaking journey stages"
-          className="no-scrollbar mt-10 flex items-center gap-6 overflow-x-auto border-b border-[#25211C] pb-4 sm:gap-10"
+          className="no-scrollbar mt-10 flex items-center gap-7 overflow-x-auto border-b border-[#25211C] pb-4 sm:gap-10"
         >
           {JOURNEY_STAGES.map((stage, idx) => {
             const isCurrent = idx === activeIndex;
@@ -451,18 +441,17 @@ export function JourneySection() {
           })}
         </div>
 
-        {/* Glowing champagne scroll progress */}
         <div className="relative h-px w-full bg-[#25211C]">
           <motion.div
             animate={{ scaleX: progress / 100 }}
             transition={{ duration: 0.45, ease: CINEMA_EASE }}
             style={{ transformOrigin: 'left center' }}
-            className="h-px w-full bg-[#C9AC77] shadow-[0_0_10px_rgba(201,172,119,0.7)]"
+            className="h-px w-full bg-[#C9AC77] shadow-[0_0_12px_rgba(201,172,119,0.8)]"
           />
         </div>
       </div>
 
-      {/* Horizontal cinematic reel */}
+      {/* Horizontal filmstrip reel — pure visual plates with 1-line captions */}
       <div
         ref={railRef}
         className="no-scrollbar mt-12 flex snap-x snap-mandatory gap-6 overflow-x-auto px-6 pb-4 lg:gap-8 lg:px-[max(3rem,calc((100vw-1320px)/2+3rem))]"
@@ -470,36 +459,24 @@ export function JourneySection() {
         {JOURNEY_STAGES.map((stage, idx) => (
           <article
             key={stage.index}
-            onClick={() => {
-              setActiveIndex(idx);
-            }}
-            className="group w-[86vw] shrink-0 snap-start cursor-pointer sm:w-[450px] lg:w-[490px]"
+            onClick={() => setActiveIndex(idx)}
+            className="group w-[88vw] shrink-0 snap-start cursor-pointer sm:w-[460px] lg:w-[520px]"
           >
             <StageVisual stage={stage} />
 
-            <div className="mt-6 flex items-baseline gap-3">
-              <span className="font-mono text-[12px] tabular text-[#C9AC77]">
-                {stage.index}
-              </span>
-              <span aria-hidden="true" className="text-[#4F483E]">
-                —
-              </span>
-              <span className="text-[12px] font-medium tracking-[0.14em] text-[#C8C1B4] uppercase">
-                {stage.phase}
-              </span>
+            <div className="mt-5 flex flex-col gap-1 border-b border-[#25211C] pb-4 sm:flex-row sm:items-baseline sm:justify-between sm:gap-4">
+              <div className="flex items-baseline gap-3">
+                <span className="font-mono text-[12px] tabular text-[#C9AC77]">
+                  {stage.index}
+                </span>
+                <h3 className="font-serif text-[26px] font-medium leading-none text-[#FAF8F4] transition-colors group-hover:text-[#E5CFA0] sm:text-[28px]">
+                  {stage.phase}
+                </h3>
+              </div>
+              <p className="text-[13px] text-[#9E978B] sm:text-right">
+                {SHORT_TITLES[stage.index] ?? stage.deliverable}
+              </p>
             </div>
-
-            <h3 className="mt-3 font-serif text-[28px] font-medium leading-[1.18] text-[#FAF8F4] transition-colors group-hover:text-[#E5CFA0]">
-              {stage.headline}
-            </h3>
-
-            <p className="mt-3 text-[15px] leading-[1.68] text-[#B8B1A5]">
-              {stage.description}
-            </p>
-
-            <p className="mt-5 border-t border-[#25211C] pt-3.5 text-[12.5px] text-[#938C80]">
-              {stage.deliverable}
-            </p>
           </article>
         ))}
       </div>
