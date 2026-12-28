@@ -53,12 +53,8 @@ function limitCorner(p: Pt, c: Pt, pageH: number): Pt {
   return next;
 }
 
-function cutPoly(
-  poly: Pt[],
-  m: Pt,
-  n: Pt,
-  keepSign: 1 | -1
-): Pt[] {
+/** Sutherland–Hodgman half-plane clip for a convex page polygon. */
+function cutPoly(poly: Pt[], m: Pt, n: Pt, keepSign: 1 | -1): Pt[] {
   const side = (q: Pt) => (q.x - m.x) * n.x + (q.y - m.y) * n.y;
   const out: Pt[] = [];
   for (let k = 0; k < poly.length; k += 1) {
@@ -82,10 +78,20 @@ function toClipPolygon(pts: Pt[], originX = 0, originY = 0): string {
     .join(', ')})`;
 }
 
-/** Lightweight Web Audio synthesizer for gentle paper-shift sounds (no MP3 assets). */
-function playPaperRustleSound(audioCtxRef: { current: AudioContext | null }, variantRef: { current: number }) {
+/**
+ * Synthesizes natural paper-shift audio via Web Audio API (no MP3 assets).
+ * Supports both a quiet 'peel' whisper when lifting a corner and a fuller
+ * 'turn' rustle when the sheet sweeps over and settles onto the opposite page.
+ */
+function playPaperSound(
+  audioCtxRef: { current: AudioContext | null },
+  variantRef: { current: number },
+  kind: 'turn' | 'peel' = 'turn'
+) {
   try {
-    const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const Ctx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!Ctx) return;
     if (!audioCtxRef.current) {
       audioCtxRef.current = new Ctx();
@@ -94,13 +100,15 @@ function playPaperRustleSound(audioCtxRef: { current: AudioContext | null }, var
     if (ctx.state === 'suspended') {
       ctx.resume().catch(() => {});
     }
-    const durations = [0.16, 0.185, 0.15];
-    const freqs = [1750, 1450, 1950];
-    const idx = variantRef.current % durations.length;
+
+    const idx = variantRef.current % 3;
     variantRef.current += 1;
+    const isPeel = kind === 'peel';
+    const durations = isPeel ? [0.09, 0.1, 0.085] : [0.165, 0.195, 0.155];
+    const centerFreqs = isPeel ? [2400, 2150, 2650] : [1650, 1400, 1880];
 
     const dur = durations[idx];
-    const sampleCount = Math.floor(ctx.sampleRate * dur);
+    const sampleCount = Math.max(1, Math.floor(ctx.sampleRate * dur));
     const buffer = ctx.createBuffer(1, sampleCount, ctx.sampleRate);
     const data = buffer.getChannelData(0);
 
@@ -108,12 +116,16 @@ function playPaperRustleSound(audioCtxRef: { current: AudioContext | null }, var
     let prevLp = 0;
     for (let i = 0; i < sampleCount; i += 1) {
       const t = i / (sampleCount - 1);
-      const env = Math.sin(Math.PI * t) * Math.pow(t, 0.72) * Math.pow(1 - t, 1.85);
+      const attack = Math.pow(t, isPeel ? 0.65 : 0.72);
+      const release = Math.pow(1 - t, isPeel ? 1.5 : 1.85);
+      const env = Math.sin(Math.PI * t) * attack * release;
       const white = Math.random() * 2 - 1;
-      lp += (white - lp) * 0.34;
+      lp += (white - lp) * (isPeel ? 0.42 : 0.31);
       const band = lp - prevLp * 0.72;
       prevLp = lp;
-      data[i] = band * env * 0.85 * (1 + 0.16 * Math.sin(t * Math.PI * 3));
+      // Subtle paper fiber flutter
+      const flutter = 1 + 0.18 * Math.sin(t * Math.PI * (isPeel ? 2.2 : 3.2));
+      data[i] = band * env * flutter * 0.92;
     }
 
     const source = ctx.createBufferSource();
@@ -121,11 +133,11 @@ function playPaperRustleSound(audioCtxRef: { current: AudioContext | null }, var
 
     const filter = ctx.createBiquadFilter();
     filter.type = 'bandpass';
-    filter.frequency.value = freqs[idx];
-    filter.Q.value = 0.9;
+    filter.frequency.value = centerFreqs[idx];
+    filter.Q.value = isPeel ? 1.2 : 0.85;
 
     const gain = ctx.createGain();
-    gain.gain.value = 0.14;
+    gain.gain.value = isPeel ? 0.055 : 0.16;
 
     source.connect(filter);
     filter.connect(gain);
@@ -154,19 +166,19 @@ function BookEdges({
 
   return (
     <div className="pointer-events-none absolute inset-0" aria-hidden="true">
-      {/* Grounded book shadow */}
+      {/* Grounded book ambient shadow */}
       <div
         style={{
           position: 'absolute',
           left: read > 0 ? 0 : PAGE_W,
           right: unread > 0 ? 0 : PAGE_W,
           top: 20,
-          bottom: -12,
-          background: 'rgba(0,0,0,0.58)',
-          filter: 'blur(22px)',
+          bottom: -14,
+          background: 'rgba(0,0,0,0.62)',
+          filter: 'blur(24px)',
         }}
       />
-      {/* Left stacked pages (hidden when closed on first spread) */}
+      {/* Left stacked paper thickness (hidden on opening spread) */}
       {leftCount > 0 &&
         Array.from({ length: leftCount }, (_, idx) => {
           const i = leftCount - idx;
@@ -184,7 +196,7 @@ function BookEdges({
             />
           );
         })}
-      {/* Right stacked pages */}
+      {/* Right stacked paper thickness */}
       {rightCount > 0 &&
         Array.from({ length: rightCount }, (_, idx) => {
           const i = rightCount - idx;
@@ -239,7 +251,7 @@ function BookFace({
       }}
     >
       {page}
-      {/* Fine paper edge and gutter shading toward the spine */}
+      {/* Fine paper edge, outer micro-sheen, and gutter shading toward the spine */}
       <div
         aria-hidden="true"
         style={{
@@ -248,8 +260,8 @@ function BookFace({
           pointerEvents: 'none',
           border: '0.55px solid rgba(0,0,0,0.095)',
           background: left
-            ? 'linear-gradient(to left, rgba(0,0,0,0.32) 0%, rgba(0,0,0,0.07) 5%, rgba(0,0,0,0) 18%, rgba(255,255,255,0.08) 100%)'
-            : 'linear-gradient(to right, rgba(0,0,0,0.32) 0%, rgba(0,0,0,0.07) 5%, rgba(0,0,0,0) 18%, rgba(255,255,255,0.08) 100%)',
+            ? 'linear-gradient(to left, rgba(0,0,0,0.34) 0%, rgba(0,0,0,0.08) 5%, rgba(0,0,0,0) 18%, rgba(255,255,255,0.09) 100%)'
+            : 'linear-gradient(to right, rgba(0,0,0,0.34) 0%, rgba(0,0,0,0.08) 5%, rgba(0,0,0,0) 18%, rgba(255,255,255,0.09) 100%)',
         }}
       />
     </div>
@@ -305,8 +317,10 @@ export function MagazineFlipBook({
   const stageRef = useRef<HTMLDivElement>(null);
   const bookRef = useRef<HTMLDivElement>(null);
   const rafRef = useRef<number | null>(null);
+  const hoverRafRef = useRef<number | null>(null);
   const animatingRef = useRef(false);
   const draggingRef = useRef(false);
+  const hoverCornerKeyRef = useRef<string | null>(null);
   const movedDuringDragRef = useRef(false);
   const dragMetaRef = useRef<{
     dir: 1 | -1;
@@ -322,13 +336,11 @@ export function MagazineFlipBook({
 
   foldRef.current = foldState;
 
-  // Keep spread clamped when page count changes
   useEffect(() => {
     if (spreadCount === 0) return;
     setSpread((prev) => clamp(prev, 0, spreadCount - 1));
   }, [spreadCount]);
 
-  // Responsive fit-to-stage scaling
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
@@ -350,13 +362,21 @@ export function MagazineFlipBook({
     };
   }, [bookW, pageH]);
 
+  const stopHoverAnim = useCallback(() => {
+    if (hoverRafRef.current !== null) {
+      cancelAnimationFrame(hoverRafRef.current);
+      hoverRafRef.current = null;
+    }
+  }, []);
+
   const stopAnim = useCallback(() => {
+    stopHoverAnim();
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
     animatingRef.current = false;
-  }, []);
+  }, [stopHoverAnim]);
 
   useEffect(() => stopAnim, [stopAnim]);
 
@@ -373,9 +393,45 @@ export function MagazineFlipBook({
     [pageH]
   );
 
+  const animateCornerTo = useCallback(
+    (dir: 1 | -1, corner: Pt, from: Pt, to: Pt, duration: number, clearAtEnd: boolean) => {
+      stopHoverAnim();
+      const startTime = performance.now();
+      const tick = (now: number) => {
+        if (draggingRef.current || animatingRef.current) {
+          hoverRafRef.current = null;
+          return;
+        }
+        const t = clamp((now - startTime) / duration, 0, 1);
+        const e = easeInOutCubic(t);
+        const nextP = limitCorner(
+          {
+            x: from.x + (to.x - from.x) * e,
+            y: from.y + (to.y - from.y) * e,
+          },
+          corner,
+          pageH
+        );
+        setFoldState({ dir, corner, p: nextP });
+        if (t < 1) {
+          hoverRafRef.current = requestAnimationFrame(tick);
+        } else {
+          hoverRafRef.current = null;
+          if (clearAtEnd) {
+            hoverCornerKeyRef.current = null;
+            setFoldState(null);
+          }
+        }
+      };
+      hoverRafRef.current = requestAnimationFrame(tick);
+    },
+    [pageH, stopHoverAnim]
+  );
+
   const jumpToSpread = useCallback(
     (target: number) => {
       stopAnim();
+      hoverCornerKeyRef.current = null;
       draggingRef.current = false;
       dragMetaRef.current = null;
       const next = clamp(target, 0, Math.max(0, spreadCount - 1));
@@ -386,7 +442,6 @@ export function MagazineFlipBook({
     [onPageChanged, spreadCount, stopAnim]
   );
 
-  // External chapter jump support
   useEffect(() => {
     if (!externalJumpRequest) return;
     jumpToSpread(Math.floor(externalJumpRequest.pageIndex / 2));
@@ -395,17 +450,21 @@ export function MagazineFlipBook({
   const settleFold = useCallback(
     (shouldTurn: boolean, activeDir: 1 | -1, activeCorner: Pt, fromPt: Pt) => {
       stopAnim();
+      hoverCornerKeyRef.current = null;
       animatingRef.current = true;
       const toPt: Pt = shouldTurn
         ? { x: PAGE_W * 2 - activeCorner.x, y: activeCorner.y }
         : activeCorner;
       const share = dist(toPt, fromPt) / (PAGE_W * 2);
-      const duration = shouldTurn ? 250 + Math.round(520 * share) : Math.max(180, Math.round(320 * share));
+      const duration = shouldTurn
+        ? 260 + Math.round(520 * share)
+        : Math.max(180, Math.round(320 * share));
       const startTime = performance.now();
 
       const stepFrame = (now: number) => {
         const rawT = clamp((now - startTime) / duration, 0, 1);
         const e = easeInOutCubic(rawT);
+        // Natural parabolic paper lift arcing smoothly across the spine
         const lift = pageH * 0.16 * Math.sin(Math.PI * e) * share;
         const nextP = limitCorner(
           {
@@ -432,7 +491,7 @@ export function MagazineFlipBook({
               onPageChanged?.(next * 2);
               return next;
             });
-            if (sound) playPaperRustleSound(audioCtxRef, soundVariantRef);
+            if (sound) playPaperSound(audioCtxRef, soundVariantRef, 'turn');
           }
         }
       };
@@ -451,14 +510,14 @@ export function MagazineFlipBook({
         foldRef.current.corner.x === c.x &&
         foldRef.current.corner.y === c.y
           ? foldRef.current.p
-          : { x: c.x - d * 12, y: c.y + (bottom ? -8 : 8) };
+          : { x: c.x - d * 18, y: c.y + (bottom ? -14 : 14) };
       setFoldState({ dir: d, corner: c, p: start });
       settleFold(true, d, c, start);
     },
     [canTurn, cornerFor, settleFold]
   );
 
-  // Keyboard navigation
+  // Keyboard arrow navigation
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'ArrowRight' || e.key === 'PageDown') turn(1);
@@ -477,28 +536,39 @@ export function MagazineFlipBook({
     };
   };
 
+  /** Smooth interactive corner lift when hovering near any of the 4 outer corners. */
   const handlePointerMoveHover = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (zoom || animatingRef.current || draggingRef.current || e.pointerType === 'touch') return;
     const at = toBookCoords(e.clientX, e.clientY);
     for (const d of [1, -1] as const) {
       for (const bottom of [true, false]) {
         const c = cornerFor(d, bottom);
-        if (canTurn(d) && dist(at, c) < 76) {
-          setFoldState({
-            dir: d,
-            corner: c,
-            p: { x: c.x - 34 * d, y: c.y + (bottom ? -28 : 28) },
-          });
+        if (canTurn(d) && dist(at, c) < 92) {
+          const key = `${d}:${bottom ? 'b' : 't'}`;
+          if (hoverCornerKeyRef.current !== key) {
+            hoverCornerKeyRef.current = key;
+            const target: Pt = { x: c.x - 42 * d, y: c.y + (bottom ? -34 : 34) };
+            const start = foldRef.current?.p || c;
+            animateCornerTo(d, c, start, target, 170, false);
+          }
           return;
         }
       }
     }
-    if (foldRef.current) setFoldState(null);
+    if (hoverCornerKeyRef.current && foldRef.current) {
+      const { dir, corner, p } = foldRef.current;
+      hoverCornerKeyRef.current = null;
+      animateCornerTo(dir, corner, p, corner, 160, true);
+    }
   };
 
   const handlePointerLeave = () => {
     if (draggingRef.current || animatingRef.current) return;
-    if (foldRef.current) setFoldState(null);
+    if (foldRef.current) {
+      const { dir, corner, p } = foldRef.current;
+      hoverCornerKeyRef.current = null;
+      animateCornerTo(dir, corner, p, corner, 160, true);
+    }
   };
 
   const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -508,6 +578,8 @@ export function MagazineFlipBook({
     if (!canTurn(dir)) return;
     const bottom = at.y >= pageH / 2;
     const c = cornerFor(dir, bottom);
+    stopHoverAnim();
+    hoverCornerKeyRef.current = null;
     draggingRef.current = true;
     movedDuringDragRef.current = false;
     dragMetaRef.current = {
@@ -519,7 +591,8 @@ export function MagazineFlipBook({
       vx: 0,
     };
     e.currentTarget.setPointerCapture(e.pointerId);
-    setFoldState({ dir, corner: c, p: c });
+    const startP = foldRef.current?.p || c;
+    setFoldState({ dir, corner: c, p: startP });
   };
 
   const handlePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -536,7 +609,10 @@ export function MagazineFlipBook({
 
     const dxClient = e.clientX - meta.startClient.x;
     const dyClient = e.clientY - meta.startClient.y;
-    if (Math.hypot(dxClient, dyClient) > 8) movedDuringDragRef.current = true;
+    if (!movedDuringDragRef.current && Math.hypot(dxClient, dyClient) > 8) {
+      movedDuringDragRef.current = true;
+      if (sound) playPaperSound(audioCtxRef, soundVariantRef, 'peel');
+    }
 
     const dxBook = (dxClient / scale) * 1.3;
     const dyBook = (dyClient / scale) * 1.3;
@@ -561,13 +637,12 @@ export function MagazineFlipBook({
     }
 
     if (!movedDuringDragRef.current) {
-      // Clean click/tap turns the page naturally
       turn(meta.dir, meta.corner.y > pageH / 2);
       return;
     }
     if (!current) return;
-    const flick = -meta.vx * meta.dir > 500;
-    const pastHalf = Math.abs(current.p.x - meta.corner.x) > PAGE_W * 0.55;
+    const flick = -meta.vx * meta.dir > 480;
+    const pastHalf = Math.abs(current.p.x - meta.corner.x) > PAGE_W * 0.52;
     settleFold(flick || pastHalf, meta.dir, meta.corner, current.p);
   };
 
@@ -575,7 +650,7 @@ export function MagazineFlipBook({
   const pageDisplayStart = i + 1;
   const pageDisplayEnd = Math.min(i + 2, pages.length);
 
-  // Geometric polygon fold calculations (1:1 port of Flutter MagazineFlipBook)
+  // Full geometric paper-fold math + dynamic lighting intensity
   const foldMath = useMemo(() => {
     if (!foldState) return null;
     const { dir, corner: c, p } = foldState;
@@ -599,7 +674,7 @@ export function MagazineFlipBook({
       return { x: q.x - n.x * 2 * s, y: q.y - n.y * 2 * s };
     });
 
-    // Exact 2D affine reflection matrix: mirror across spine, then reflect across fold line
+    // Exact 2D reflection matrix: mirror across spine, then reflect across fold line
     const a00 = 1 - 2 * n.x * n.x;
     const a01 = -2 * n.x * n.y;
     const a11 = 1 - 2 * n.y * n.y;
@@ -608,10 +683,20 @@ export function MagazineFlipBook({
       2 * PAGE_W * a00 + dDot * n.x
     }, ${2 * PAGE_W * a01 + dDot * n.y})`;
 
-    const shadowEnd: Pt = { x: m.x + n.x * 120, y: m.y + n.y * 120 };
-    const glossEnd: Pt = { x: m.x - n.x * 120, y: m.y - n.y * 120 };
-    const creaseStart: Pt = { x: m.x + n.x * 24, y: m.y + n.y * 24 };
-    const creaseEnd: Pt = { x: m.x - n.x * 24, y: m.y - n.y * 24 };
+    // Dynamic lift intensity (0 = flat, 1 = mid-turn peak) drives shadow spread & shine
+    const turnFrac = clamp(Math.abs(c.x - p.x) / (PAGE_W * 2), 0, 1);
+    const liftAmount = Math.max(0.18, Math.sin(Math.PI * turnFrac));
+
+    const shadowReach = 70 + liftAmount * 95;
+    const oppositeShadowReach = 28 + liftAmount * 64;
+    const shadowEnd: Pt = { x: m.x + n.x * shadowReach, y: m.y + n.y * shadowReach };
+    const oppositeShadowEnd: Pt = {
+      x: m.x - n.x * oppositeShadowReach,
+      y: m.y - n.y * oppositeShadowReach,
+    };
+    const glossEnd: Pt = { x: m.x - n.x * 135, y: m.y - n.y * 135 };
+    const creaseStart: Pt = { x: m.x + n.x * 26, y: m.y + n.y * 26 };
+    const creaseEnd: Pt = { x: m.x - n.x * 26, y: m.y - n.y * 26 };
 
     return {
       dir,
@@ -620,8 +705,10 @@ export function MagazineFlipBook({
       lifted,
       flap,
       cssMatrix,
+      liftAmount,
       m,
       shadowEnd,
+      oppositeShadowEnd,
       glossEnd,
       creaseStart,
       creaseEnd,
@@ -638,7 +725,7 @@ export function MagazineFlipBook({
       }}
       className="flex min-h-0 flex-1 flex-col select-none text-[#F5F2EC]"
     >
-      {/* Top status bar matching Flutter MagazineFlipBook */}
+      {/* Top reader bar matching Flutter MagazineFlipBook */}
       <div className="flex items-center justify-between gap-3 px-4 py-2">
         <p className="font-mono text-[12px] tracking-[0.04em] text-[#D5AF76] tabular">
           Pages {pageDisplayStart}–{pageDisplayEnd} of {pages.length}
@@ -664,7 +751,6 @@ export function MagazineFlipBook({
           zoom ? 'overflow-auto p-6' : 'overflow-hidden'
         }`}
       >
-        {/* Left/Right edge buttons */}
         {!zoom && (
           <>
             <button
@@ -713,7 +799,7 @@ export function MagazineFlipBook({
               touchAction: zoom ? 'pan-x pan-y' : 'none',
               cursor: zoom ? 'grab' : foldMath ? 'grabbing' : 'pointer',
               boxShadow:
-                '0 16px 30px 2px rgba(0,0,0,0.48), 0 4px 7px rgba(0,0,0,0.22)',
+                '0 18px 34px 2px rgba(0,0,0,0.52), 0 4px 8px rgba(0,0,0,0.24)',
             }}
           >
             {/* Stacked page edges */}
@@ -743,7 +829,7 @@ export function MagazineFlipBook({
               />
             </div>
 
-            {/* Soft centre spine binding shadow + highlight */}
+            {/* Soft centre spine binding shadow + paper ridge highlight */}
             <div
               aria-hidden="true"
               style={{
@@ -754,7 +840,7 @@ export function MagazineFlipBook({
                 height: pageH,
                 pointerEvents: 'none',
                 background:
-                  'linear-gradient(to right, rgba(0,0,0,0) 0%, rgba(0,0,0,0.095) 28%, rgba(0,0,0,0.26) 50%, rgba(0,0,0,0.095) 72%, rgba(0,0,0,0) 100%)',
+                  'linear-gradient(to right, rgba(0,0,0,0) 0%, rgba(0,0,0,0.10) 28%, rgba(0,0,0,0.28) 50%, rgba(0,0,0,0.10) 72%, rgba(0,0,0,0) 100%)',
               }}
             />
             <div
@@ -767,14 +853,14 @@ export function MagazineFlipBook({
                 height: pageH,
                 pointerEvents: 'none',
                 background:
-                  'linear-gradient(to right, rgba(255,255,255,0.14), rgba(0,0,0,0))',
+                  'linear-gradient(to right, rgba(255,255,255,0.16), rgba(0,0,0,0))',
               }}
             />
 
-            {/* Active corner-peel polygon fold layers */}
+            {/* Active ultra-realistic geometric paper-fold layers */}
             {foldMath && (
               <>
-                {/* Flat remaining half of the turning page */}
+                {/* Flat remaining portion of the turning page */}
                 <div
                   style={{
                     position: 'absolute',
@@ -794,7 +880,7 @@ export function MagazineFlipBook({
                   />
                 </div>
 
-                {/* Cast shadow + crease on underneath page */}
+                {/* Cast drop shadow onto BOTH the revealed sheet AND the opposite flat page */}
                 <svg
                   width={bookW}
                   height={pageH}
@@ -802,8 +888,8 @@ export function MagazineFlipBook({
                   className="pointer-events-none absolute inset-0 overflow-visible"
                 >
                   <defs>
-                    <filter id="cbk-flap-shadow" x="-30%" y="-30%" width="160%" height="160%">
-                      <feGaussianBlur stdDeviation="12" />
+                    <filter id="cbk-flap-shadow" x="-35%" y="-35%" width="170%" height="170%">
+                      <feGaussianBlur stdDeviation={10 + foldMath.liftAmount * 8} />
                     </filter>
                     <linearGradient
                       id="cbk-under-grad"
@@ -813,22 +899,44 @@ export function MagazineFlipBook({
                       x2={foldMath.shadowEnd.x}
                       y2={foldMath.shadowEnd.y}
                     >
-                      <stop offset="0%" stopColor="rgba(0,0,0,0.50)" />
-                      <stop offset="35%" stopColor="rgba(0,0,0,0.19)" />
+                      <stop offset="0%" stopColor={`rgba(0,0,0,${(0.46 + foldMath.liftAmount * 0.14).toFixed(2)})`} />
+                      <stop offset="32%" stopColor="rgba(0,0,0,0.20)" />
+                      <stop offset="100%" stopColor="rgba(0,0,0,0)" />
+                    </linearGradient>
+                    <linearGradient
+                      id="cbk-opposite-grad"
+                      gradientUnits="userSpaceOnUse"
+                      x1={foldMath.m.x}
+                      y1={foldMath.m.y}
+                      x2={foldMath.oppositeShadowEnd.x}
+                      y2={foldMath.oppositeShadowEnd.y}
+                    >
+                      <stop offset="0%" stopColor={`rgba(0,0,0,${(0.22 * foldMath.liftAmount).toFixed(2)})`} />
                       <stop offset="100%" stopColor="rgba(0,0,0,0)" />
                     </linearGradient>
                   </defs>
+                  {/* Soft blurred shadow projected underneath the lifted flap */}
                   {foldMath.flap.length >= 3 && (
                     <polygon
-                      points={foldMath.flap.map((p) => `${p.x},${p.y + 8}`).join(' ')}
-                      fill="rgba(0,0,0,0.40)"
+                      points={foldMath.flap
+                        .map((p) => `${p.x - foldMath.dir * (3 + foldMath.liftAmount * 6)},${p.y + 7 + foldMath.liftAmount * 5}`)
+                        .join(' ')}
+                      fill={`rgba(0,0,0,${(0.32 + foldMath.liftAmount * 0.22).toFixed(2)})`}
                       filter="url(#cbk-flap-shadow)"
                     />
                   )}
+                  {/* Deep gutter occlusion along the fold on the newly revealed page */}
                   {foldMath.lifted.length >= 3 && (
                     <polygon
                       points={foldMath.lifted.map((p) => `${p.x},${p.y}`).join(' ')}
                       fill="url(#cbk-under-grad)"
+                    />
+                  )}
+                  {/* Subtle ambient bounce shadow along the stationary side of the crease */}
+                  {foldMath.remaining.length >= 3 && (
+                    <polygon
+                      points={foldMath.remaining.map((p) => `${p.x},${p.y}`).join(' ')}
+                      fill="url(#cbk-opposite-grad)"
                     />
                   )}
                 </svg>
@@ -869,7 +977,7 @@ export function MagazineFlipBook({
                   </div>
                 </div>
 
-                {/* Gloss sheen and crisp bent-paper crease stroke */}
+                {/* Specular paper curl shine + tight bright-to-dark bent crease line */}
                 <svg
                   width={bookW}
                   height={pageH}
@@ -885,11 +993,15 @@ export function MagazineFlipBook({
                       x2={foldMath.glossEnd.x}
                       y2={foldMath.glossEnd.y}
                     >
-                      <stop offset="0%" stopColor="rgba(0,0,0,0.25)" />
-                      <stop offset="12%" stopColor="rgba(0,0,0,0)" />
-                      <stop offset="30%" stopColor="rgba(255,255,255,0.5)" />
-                      <stop offset="65%" stopColor="rgba(255,255,255,0)" />
-                      <stop offset="100%" stopColor="rgba(0,0,0,0.12)" />
+                      <stop offset="0%" stopColor="rgba(0,0,0,0.28)" />
+                      <stop offset="10%" stopColor="rgba(0,0,0,0.03)" />
+                      <stop
+                        offset="28%"
+                        stopColor={`rgba(255,255,255,${(0.38 + foldMath.liftAmount * 0.28).toFixed(2)})`}
+                      />
+                      <stop offset="56%" stopColor="rgba(255,255,255,0.04)" />
+                      <stop offset="86%" stopColor="rgba(0,0,0,0.06)" />
+                      <stop offset="100%" stopColor="rgba(0,0,0,0.16)" />
                     </linearGradient>
                     <linearGradient
                       id="cbk-crease-grad"
@@ -900,8 +1012,8 @@ export function MagazineFlipBook({
                       y2={foldMath.creaseEnd.y}
                     >
                       <stop offset="0%" stopColor="rgba(0,0,0,0)" />
-                      <stop offset="38%" stopColor="rgba(0,0,0,0.4)" />
-                      <stop offset="55%" stopColor="rgba(255,255,255,0.75)" />
+                      <stop offset="36%" stopColor="rgba(0,0,0,0.44)" />
+                      <stop offset="54%" stopColor="rgba(255,255,255,0.82)" />
                       <stop offset="100%" stopColor="rgba(0,0,0,0)" />
                     </linearGradient>
                   </defs>
@@ -915,7 +1027,7 @@ export function MagazineFlipBook({
                         points={foldMath.flap.map((p) => `${p.x},${p.y}`).join(' ')}
                         fill="none"
                         stroke="url(#cbk-crease-grad)"
-                        strokeWidth="1.25"
+                        strokeWidth="1.4"
                       />
                     </>
                   )}
@@ -975,7 +1087,7 @@ export function MagazineFlipBook({
         </button>
       </div>
 
-      {/* All-pages thumbnail bottom sheet */}
+      {/* All-pages thumbnail sheet */}
       {thumbsOpen && (
         <div className="fixed inset-0 z-50 flex flex-col justify-end">
           <button

@@ -3002,6 +3002,8 @@ class _AuthorScreenState extends State<AuthorScreen> {
               child: MagazineFlipBook(
                 pages: sheets.map(_buildFlipSheetWidget).toList(),
                 initialPage: _flipPageIndex,
+                paperBackColor: _paperTheme.palette.paper,
+                soundEnabled: _soundEnabled,
                 onPageChanged: _onPageShifted,
               ),
             ),
