@@ -128,11 +128,10 @@ Base URL is `VITE_PUBLISH_API_BASE` (`https://chithrika-api.vidhviit-api-2027.wo
    ```bash
    npx wrangler login
    ```
-2. Verify your existing D1 database ID for `chithrika-db`:
+2. Confirm your existing D1 database ID (`3373ea07-4277-49b1-914f-5cfa3caf1bbc`, already set in `cloudflare/wrangler.toml`):
    ```bash
    npx wrangler d1 list
    ```
-   Paste the returned `database_id` into `cloudflare/wrangler.toml` (replacing `REPLACE_WITH_CHITHRIKA_DB_ID`).
 3. Verify your existing R2 bucket `chithrika` exists:
    ```bash
    npx wrangler r2 bucket list

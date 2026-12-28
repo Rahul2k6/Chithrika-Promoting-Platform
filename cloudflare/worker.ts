@@ -592,19 +592,35 @@ export default {
     }
 
     try {
-      // GET /api/publish/health (simple readiness verification)
+      // GET / & GET /api/publish/health (clean production readiness response)
       if (request.method === 'GET' && (pathname === '/' || pathname === '/api/publish/health')) {
+        const hasR2 = Boolean(env.BOOKS);
+        const hasD1 = Boolean(env.DB);
         return jsonResponse(
           {
             service: 'chithrika-api',
             phase: 1,
-            status: 'ok',
+            status: hasR2 && hasD1 ? 'ok' : 'degraded',
             bindings: {
-              r2: Boolean(env.BOOKS),
-              d1: Boolean(env.DB),
+              r2: hasR2,
+              d1: hasD1,
             },
           },
           200,
+          cors
+        );
+      }
+
+      // Fail loudly with clear diagnostics if Cloudflare Dashboard bindings are not attached yet
+      if (!env.BOOKS || !env.DB) {
+        const missing = [!env.BOOKS ? 'BOOKS (R2 bucket: chithrika)' : '', !env.DB ? 'DB (D1 database: chithrika-db)' : '']
+          .filter(Boolean)
+          .join(', ');
+        return jsonResponse(
+          {
+            error: `Worker is missing required Cloudflare binding(s): ${missing}. Attach them in Cloudflare Dashboard -> Workers -> chithrika-api -> Settings -> Bindings.`,
+          },
+          503,
           cors
         );
       }
@@ -633,7 +649,7 @@ export default {
       if (request.method === 'GET' && pathname === '/api/publish/discover') {
         const res = await env.DB.prepare(
           `SELECT * FROM books
-           WHERE status = 'published' AND visibility = 'public' AND moderation_status = 'approved'
+           WHERE status = 'published' AND visibility = 'public' AND COALESCE(moderation_status, 'approved') = 'approved'
            ORDER BY published_at DESC`
         ).all<BookRow>();
         const rows = res.results || [];
@@ -674,7 +690,7 @@ export default {
 
         const res = await env.DB.prepare(
           `SELECT * FROM books
-           WHERE status = 'published' AND visibility = 'public' AND moderation_status = 'approved'
+           WHERE status = 'published' AND visibility = 'public' AND COALESCE(moderation_status, 'approved') = 'approved'
            ORDER BY published_at DESC`
         ).all<BookRow>();
         const filtered = (res.results || [])
@@ -713,7 +729,7 @@ export default {
       if (request.method === 'GET' && pathname === '/api/publish/authors') {
         const res = await env.DB.prepare(
           `SELECT * FROM books
-           WHERE status = 'published' AND visibility = 'public' AND moderation_status = 'approved'
+           WHERE status = 'published' AND visibility = 'public' AND COALESCE(moderation_status, 'approved') = 'approved'
            ORDER BY published_at DESC`
         ).all<BookRow>();
         const authors = buildAuthorsFromRows(res.results || []);
@@ -726,7 +742,7 @@ export default {
         const slug = cleanText(decodeURIComponent(authorMatch[1]), 60).toLowerCase();
         const res = await env.DB.prepare(
           `SELECT * FROM books
-           WHERE status = 'published' AND visibility = 'public' AND moderation_status = 'approved' AND author_slug = ?
+           WHERE status = 'published' AND visibility = 'public' AND COALESCE(moderation_status, 'approved') = 'approved' AND author_slug = ?
            ORDER BY published_at DESC`
         )
           .bind(slug)
@@ -1125,6 +1141,16 @@ export default {
             )
             .run();
 
+          if (body.author && typeof body.author === 'object') {
+            await env.DB.prepare(
+              `UPDATE authors SET bio = ?, preferred_method = ?, public_email = ?,
+               public_phone = ?, whatsapp_number = ?, social_json = ?, updated_at = ?
+               WHERE slug = ?`
+            )
+              .bind(authorBio, pref, email, phone, whatsapp, socialJson, now, row.author_slug)
+              .run();
+          }
+
           const updated = await env.DB.prepare('SELECT * FROM books WHERE id = ?')
             .bind(bookId)
             .first<BookRow>();
@@ -1155,7 +1181,7 @@ export default {
 
           const now = new Date().toISOString();
           await env.DB.prepare(
-            'UPDATE books SET cover_key = ?, cover_mime = ?, cover_version = cover_version + 1, updated_at = ? WHERE id = ?'
+            'UPDATE books SET cover_key = ?, cover_mime = ?, cover_version = COALESCE(cover_version, 1) + 1, updated_at = ? WHERE id = ?'
           )
             .bind(newCoverKey, cover.mime, now, bookId)
             .run();
@@ -1223,12 +1249,18 @@ export default {
           await env.BOOKS.delete(row.package_key);
           await env.BOOKS.delete(row.cover_key);
           await env.DB.prepare('DELETE FROM books WHERE id = ?').bind(bookId).run();
+          await env.DB.prepare(
+            'DELETE FROM authors WHERE slug = ? AND NOT EXISTS (SELECT 1 FROM books WHERE author_slug = ?)'
+          )
+            .bind(row.author_slug, row.author_slug)
+            .run();
           return jsonResponse({ deleted: true, bookId }, 200, cors);
         }
       }
 
       return jsonResponse({ error: 'API endpoint not found.' }, 404, cors);
-    } catch {
+    } catch (err) {
+      console.error('chithrika-api error:', err instanceof Error ? err.message : String(err));
       return jsonResponse({ error: 'Internal server error.' }, 500, cors);
     }
   },

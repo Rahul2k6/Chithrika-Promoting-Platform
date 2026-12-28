@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowUpRight, Mail, Users } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, Mail, RotateCw, Users } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { FilmReveal } from '../components/MotionPrimitives';
 import { BookCoverCard } from '../components/publish/BookCoverCard';
@@ -12,15 +12,19 @@ export function AuthorsDirectoryPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [contactAuthor, setContactAuthor] = useState<AuthorPublicInfo | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
     let active = true;
+    setLoading(true);
+    setError('');
     fetchAuthors()
       .then((list) => {
-        if (active) setAuthors(list);
+        if (active) setAuthors(Array.isArray(list) ? list : []);
       })
       .catch((err) => {
         if (active) {
+          setAuthors([]);
           setError(err instanceof Error ? err.message : 'Unable to load authors.');
         }
       })
@@ -30,7 +34,7 @@ export function AuthorsDirectoryPage() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [reloadKey]);
 
   return (
     <div className="min-h-screen bg-[#070605] pb-24 pt-28 text-[#F5F2EC]">
@@ -47,9 +51,22 @@ export function AuthorsDirectoryPage() {
           </p>
         </FilmReveal>
 
-        {error && (
-          <div className="mt-10 border border-red-500/40 bg-red-950/30 p-5 text-[14px] text-red-200">
-            {error}
+        {!loading && error && (
+          <div className="mt-10 flex flex-col items-start justify-between gap-4 border border-red-500/40 bg-red-950/30 p-6 sm:flex-row sm:items-center">
+            <div>
+              <p className="font-mono text-[11px] tracking-[0.16em] text-red-300 uppercase">
+                Unable to load authors
+              </p>
+              <p className="mt-1.5 text-[14px] leading-relaxed text-red-100">{error}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setReloadKey((k) => k + 1)}
+              className="inline-flex h-10 shrink-0 items-center gap-2 border border-red-400/50 px-4 text-[12px] font-medium text-red-100 transition-colors hover:border-[#C9AC77] hover:text-[#E5CFA0]"
+            >
+              <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
+              Try again
+            </button>
           </div>
         )}
 
@@ -141,10 +158,13 @@ export function AuthorProfilePage({ slug }: { slug: string }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [contactOpen, setContactOpen] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
     let active = true;
     setLoading(true);
+    setError('');
+    setAuthor(null);
     fetchAuthorBySlug(slug)
       .then((a) => {
         if (active) setAuthor(a);
@@ -160,7 +180,7 @@ export function AuthorProfilePage({ slug }: { slug: string }) {
     return () => {
       active = false;
     };
-  }, [slug]);
+  }, [slug, reloadKey]);
 
   return (
     <div className="min-h-screen bg-[#070605] pb-24 pt-28 text-[#F5F2EC]">
@@ -179,8 +199,16 @@ export function AuthorProfilePage({ slug }: { slug: string }) {
         )}
 
         {!loading && error && (
-          <div className="mt-10 border border-red-500/40 bg-red-950/30 p-6 text-[14.5px] text-red-200">
-            {error}
+          <div className="mt-10 flex flex-col items-start justify-between gap-4 border border-red-500/40 bg-red-950/30 p-6 sm:flex-row sm:items-center">
+            <p className="text-[14.5px] text-red-100">{error}</p>
+            <button
+              type="button"
+              onClick={() => setReloadKey((k) => k + 1)}
+              className="inline-flex h-10 shrink-0 items-center gap-2 border border-red-400/50 px-4 text-[12px] font-medium text-red-100 transition-colors hover:border-[#C9AC77] hover:text-[#E5CFA0]"
+            >
+              <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
+              Try again
+            </button>
           </div>
         )}
 

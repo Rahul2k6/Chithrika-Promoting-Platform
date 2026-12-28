@@ -8,11 +8,10 @@ binding = "BOOKS"
 bucket_name = "chithrika"
 
 # Native Cloudflare D1 binding (existing database: chithrika-db)
-# Replace database_id with the exact ID shown in Cloudflare Dashboard -> D1 -> chithrika-db
 [[d1_databases]]
 binding = "DB"
 database_name = "chithrika-db"
-database_id = "REPLACE_WITH_CHITHRIKA_DB_ID"
+database_id = "3373ea07-4277-49b1-914f-5cfa3caf1bbc"
 
 [vars]
 # Phase 1: Public website origin only.

@@ -1,0 +1,1701 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
+import 'package:printing/printing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../widgets/magazine_flip_book.dart';
+
+const _authorBlack = Color(0xFF0F0F11);
+const _authorSurface = Color(0xFF19191C);
+const _authorBorder = Color(0xFF34343B);
+const _authorGold = Color(0xFFD5AF76);
+const _authorPaper = Color(0xFFFBF8F1);
+const _authorInk = Color(0xFF1E1D1B);
+const _authorMuted = Color(0xFF9E9B95);
+
+const _authorStorageKey = 'chithrika_author_books_v1';
+const _authorStorageLimit = 30 * 1024 * 1024;
+
+class AuthorScreen extends StatefulWidget {
+  const AuthorScreen({super.key, this.onPlayPageRustle});
+
+  /// Optional audio hook triggered when a page turn completes.
+  final VoidCallback? onPlayPageRustle;
+
+  @override
+  State<AuthorScreen> createState() => _AuthorScreenState();
+}
+
+class _AuthorScreenState extends State<AuthorScreen> {
+  SharedPreferences? _prefs;
+  List<Map<String, dynamic>> _books = <Map<String, dynamic>>[];
+  Map<String, dynamic>? _book;
+
+  final TextEditingController _titleController = TextEditingController();
+  final TextEditingController _subtitleController = TextEditingController();
+  final TextEditingController _authorController = TextEditingController();
+  final TextEditingController _endNoteController = TextEditingController();
+  final TextEditingController _chapterTitleController = TextEditingController();
+  final TextEditingController _bodyController = TextEditingController();
+
+  Timer? _saveTimer;
+
+  int _chapterIndex = 0;
+  int _flipPageIndex = 0;
+  int _storageBytes = 0;
+
+  bool _loading = true;
+  bool _saving = false;
+  bool _flipPreview = false;
+  bool _bold = false;
+  bool _italic = false;
+
+  bool get _desktop => MediaQuery.sizeOf(context).width >= 920;
+
+  List<Map<String, dynamic>> get _chapters {
+    final raw = _book?['chapters'];
+    if (raw is! List) return <Map<String, dynamic>>[];
+    return raw
+        .whereType()
+        .map((item) => Map<String, dynamic>.from(item))
+        .toList();
+  }
+
+  Map<String, dynamic>? get _currentChapter {
+    final chapters = _chapters;
+    if (_chapterIndex < 0 || _chapterIndex >= chapters.length) return null;
+    return chapters[_chapterIndex];
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadBooks());
+  }
+
+  @override
+  void dispose() {
+    _saveTimer?.cancel();
+    _titleController.dispose();
+    _subtitleController.dispose();
+    _authorController.dispose();
+    _endNoteController.dispose();
+    _chapterTitleController.dispose();
+    _bodyController.dispose();
+    super.dispose();
+  }
+
+  void _message(String value) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(value), behavior: SnackBarBehavior.floating),
+    );
+  }
+
+  List<Map<String, dynamic>> _normaliseChapters(dynamic raw) {
+    if (raw is! List) {
+      return <Map<String, dynamic>>[
+        <String, dynamic>{
+          'title': 'Chapter I',
+          'body': '',
+          'images': <dynamic>[],
+        },
+      ];
+    }
+    final chapters = raw.whereType().map((item) {
+      final chapter = Map<String, dynamic>.from(item);
+      chapter['title'] = (chapter['title'] ?? 'Untitled Chapter').toString();
+      chapter['body'] = (chapter['body'] ?? '').toString();
+      if (chapter['images'] is! List) {
+        chapter['images'] = <dynamic>[];
+      }
+      return chapter;
+    }).toList();
+    if (chapters.isEmpty) {
+      chapters.add(<String, dynamic>{
+        'title': 'Chapter I',
+        'body': '',
+        'images': <dynamic>[],
+      });
+    }
+    return chapters;
+  }
+
+  Future<void> _loadBooks() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_authorStorageKey);
+      final books = <Map<String, dynamic>>[];
+
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is List<dynamic>) {
+          for (final item in decoded) {
+            if (item is! Map) continue;
+            final book = Map<String, dynamic>.from(item);
+            book['title'] = (book['title'] ?? 'Untitled Novel').toString();
+            book['subtitle'] = (book['subtitle'] ?? '').toString();
+            book['author'] = (book['author'] ?? '').toString();
+            book['endNote'] = (book['endNote'] ?? 'THE END').toString();
+            book['chapters'] = _normaliseChapters(book['chapters']);
+            books.add(book);
+          }
+        }
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _prefs = prefs;
+        _books = books;
+        _loading = false;
+      });
+      await _calculateStorage();
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _loading = false);
+      _message('Could not load local books.');
+    }
+  }
+
+  Future<void> _calculateStorage() async {
+    final prefs = _prefs ?? await SharedPreferences.getInstance();
+    double total = 0;
+    for (final key in prefs.getKeys()) {
+      if (key.startsWith('chithrika_author_') ||
+          key.startsWith('chithrika_projects_v1_') ||
+          key.startsWith('chithrika_cache_') ||
+          key.startsWith('chithrika_temp_')) {
+        final value = prefs.get(key);
+        total += key.length * 2;
+        if (value is String) {
+          total += value.length * 2;
+        } else if (value is List<dynamic>) {
+          total += value.length * 8;
+        }
+      }
+    }
+    if (mounted) setState(() => _storageBytes = total.round());
+  }
+
+  Future<bool> _saveAll({bool showMessage = false}) async {
+    final prefs = _prefs;
+    if (prefs == null) return false;
+    final encoded = jsonEncode(_books);
+    if (encoded.length * 2 > _authorStorageLimit) {
+      _message('Storage limit reached. Export or remove an old book first.');
+      return false;
+    }
+    if (mounted) setState(() => _saving = true);
+    try {
+      final ok = await prefs.setString(_authorStorageKey, encoded);
+      if (!ok) throw StateError('Local save failed');
+      await _calculateStorage();
+      if (showMessage) _message('Saved on this device.');
+      return true;
+    } catch (_) {
+      _message('Could not save. Previous saved copy kept.');
+      return false;
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  void _scheduleSave() {
+    _saveTimer?.cancel();
+    _saveTimer = Timer(const Duration(milliseconds: 650), () async {
+      await _saveCurrentChapter();
+      await _saveAll();
+    });
+  }
+
+  Future<void> _saveCurrentChapter() async {
+    if (_book == null) return;
+    final chapters = _chapters;
+    if (_chapterIndex >= 0 && _chapterIndex < chapters.length) {
+      chapters[_chapterIndex]['title'] = _chapterTitleController.text;
+      chapters[_chapterIndex]['body'] = _bodyController.text;
+      _book!['chapters'] = chapters;
+    }
+    _book!['title'] = _titleController.text;
+    _book!['subtitle'] = _subtitleController.text;
+    _book!['author'] = _authorController.text;
+    _book!['endNote'] = _endNoteController.text;
+    _book!['updated'] = DateTime.now().millisecondsSinceEpoch;
+  }
+
+  Future<void> _createBook() async {
+    final title = TextEditingController();
+    final author = TextEditingController();
+    final subtitle = TextEditingController();
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: _authorSurface,
+        title: const Text('New Novel'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: title,
+              autofocus: true,
+              decoration: const InputDecoration(labelText: 'Cover title'),
+            ),
+            TextField(
+              controller: subtitle,
+              decoration:
+                  const InputDecoration(labelText: 'Subtitle / tagline'),
+            ),
+            TextField(
+              controller: author,
+              decoration: const InputDecoration(labelText: 'Author name'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Create'),
+          ),
+        ],
+      ),
+    );
+
+    final titleText = title.text.trim();
+    final subtitleText = subtitle.text.trim();
+    final authorText = author.text.trim();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      title.dispose();
+      subtitle.dispose();
+      author.dispose();
+    });
+
+    if (ok != true || titleText.isEmpty || !mounted) return;
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final book = <String, dynamic>{
+      'id': DateTime.now().microsecondsSinceEpoch.toString(),
+      'title': titleText,
+      'subtitle': subtitleText,
+      'author': authorText,
+      'endNote': 'THE END',
+      'coverImage': null,
+      'created': now,
+      'updated': now,
+      'chapters': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'title': 'Chapter I',
+          'body': '',
+          'images': <dynamic>[],
+        },
+      ],
+    };
+
+    setState(() => _books.insert(0, book));
+    final saved = await _saveAll();
+    if (!mounted) return;
+    if (!saved) {
+      setState(() => _books.removeWhere((b) => b['id'] == book['id']));
+      return;
+    }
+    await _openBook(book);
+  }
+
+  Future<void> _openBook(Map<String, dynamic> book) async {
+    _saveTimer?.cancel();
+    await _saveCurrentChapter();
+    await _saveAll();
+    if (!mounted) return;
+
+    final idx = _books.indexWhere((b) => b['id'] == book['id']);
+    if (idx < 0) return;
+
+    final selected = _books[idx];
+    final chapters = _normaliseChapters(selected['chapters']);
+    selected['chapters'] = chapters;
+
+    setState(() {
+      _book = selected;
+      _chapterIndex = 0;
+      _flipPageIndex = 0;
+      _flipPreview = false;
+      _bold = false;
+      _italic = false;
+      _titleController.text = (selected['title'] ?? '').toString();
+      _subtitleController.text = (selected['subtitle'] ?? '').toString();
+      _authorController.text = (selected['author'] ?? '').toString();
+      _endNoteController.text = (selected['endNote'] ?? 'THE END').toString();
+      _chapterTitleController.text =
+          (chapters.first['title'] ?? 'Chapter I').toString();
+      _bodyController.text = (chapters.first['body'] ?? '').toString();
+    });
+  }
+
+  Future<void> _backToLibrary() async {
+    _saveTimer?.cancel();
+    await _saveCurrentChapter();
+    await _saveAll();
+    if (!mounted) return;
+    setState(() {
+      _book = null;
+      _flipPreview = false;
+      _flipPageIndex = 0;
+    });
+  }
+
+  Future<void> _selectChapter(int index) async {
+    _saveTimer?.cancel();
+    await _saveCurrentChapter();
+    await _saveAll();
+    if (!mounted) return;
+    final chapters = _chapters;
+    if (index < 0 || index >= chapters.length) return;
+    setState(() {
+      _chapterIndex = index;
+      _flipPageIndex = 0;
+      _flipPreview = false;
+      _chapterTitleController.text =
+          (chapters[index]['title'] ?? '').toString();
+      _bodyController.text = (chapters[index]['body'] ?? '').toString();
+    });
+  }
+
+  Future<void> _addChapter() async {
+    if (_book == null) return;
+    _saveTimer?.cancel();
+    await _saveCurrentChapter();
+    final chapters = _chapters;
+    chapters.add(<String, dynamic>{
+      'title': 'Chapter ${chapters.length + 1}',
+      'body': '',
+      'images': <dynamic>[],
+    });
+    _book!['chapters'] = chapters;
+    if (!mounted) return;
+    setState(() {
+      _chapterIndex = chapters.length - 1;
+      _chapterTitleController.text = chapters.last['title'].toString();
+      _bodyController.clear();
+      _flipPreview = false;
+    });
+    await _saveAll();
+  }
+
+  Future<void> _deleteChapter() async {
+    final chapters = _chapters;
+    if (_book == null || chapters.length <= 1) {
+      _message('A book needs at least one chapter.');
+      return;
+    }
+    final confirmed = await _confirm(
+      'Delete chapter?',
+      'Remove this chapter and its images.',
+    );
+    if (!confirmed || !mounted) return;
+    _saveTimer?.cancel();
+    chapters.removeAt(_chapterIndex);
+    _book!['chapters'] = chapters;
+    _chapterIndex = (_chapterIndex - 1).clamp(0, chapters.length - 1).toInt();
+    setState(() {
+      _chapterTitleController.text =
+          (chapters[_chapterIndex]['title'] ?? '').toString();
+      _bodyController.text = (chapters[_chapterIndex]['body'] ?? '').toString();
+      _flipPreview = false;
+    });
+    await _saveAll();
+  }
+
+  Future<bool> _confirm(String title, String body) async {
+    final res = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: _authorSurface,
+        title: Text(title),
+        content: Text(body),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Continue'),
+          ),
+        ],
+      ),
+    );
+    return res ?? false;
+  }
+
+  Future<void> _deleteBook(Map<String, dynamic> book) async {
+    final confirmed = await _confirm(
+      'Delete book?',
+      'This permanently deletes this book from your device.',
+    );
+    if (!confirmed || !mounted) return;
+    final backup = List<dynamic>.from(_books);
+    setState(() => _books.removeWhere((b) => b['id'] == book['id']));
+    if (!(await _saveAll()) && mounted) {
+      setState(() => _books = List<Map<String, dynamic>>.from(backup));
+    }
+  }
+
+  Future<void> _pickCoverImage() async {
+    if (_book == null) return;
+    try {
+      final file = await FilePicker.pickFile(type: FileType.image);
+      if (file == null) return;
+      final bytes = await file.readAsBytes();
+      if (bytes.isEmpty || !mounted) return;
+      if (_storageBytes + bytes.length * 2 > _authorStorageLimit) {
+        _message('Storage limit reached.');
+        return;
+      }
+      _book!['coverImage'] = base64Encode(bytes);
+      setState(() {});
+      await _saveAll(showMessage: true);
+    } catch (_) {
+      _message('Could not set cover image.');
+    }
+  }
+
+  Future<void> _insertImage() async {
+    if (_book == null) return;
+    final chapters = _chapters;
+    if (_chapterIndex < 0 || _chapterIndex >= chapters.length) return;
+    try {
+      final file = await FilePicker.pickFile(type: FileType.image);
+      if (file == null) return;
+      final bytes = await file.readAsBytes();
+      if (bytes.isEmpty || !mounted) return;
+      if (_storageBytes + bytes.length * 2 > _authorStorageLimit) {
+        _message('Storage limit reached.');
+        return;
+      }
+      final images = List<dynamic>.from(
+        chapters[_chapterIndex]['images'] as List<dynamic>? ?? <dynamic>[],
+      );
+      images.add(<String, dynamic>{
+        'name': file.name,
+        'data': base64Encode(bytes),
+      });
+      chapters[_chapterIndex]['images'] = images;
+      _book!['chapters'] = chapters;
+      setState(() {});
+      await _saveCurrentChapter();
+      await _saveAll(showMessage: true);
+    } catch (_) {
+      _message('Unable to insert image.');
+    }
+  }
+
+  Future<void> _removeImage(int index) async {
+    final chapters = _chapters;
+    if (_chapterIndex < 0 || _chapterIndex >= chapters.length) return;
+    final images = List<dynamic>.from(
+      chapters[_chapterIndex]['images'] as List<dynamic>? ?? <dynamic>[],
+    );
+    if (index < 0 || index >= images.length) return;
+    images.removeAt(index);
+    chapters[_chapterIndex]['images'] = images;
+    _book!['chapters'] = chapters;
+    setState(() {});
+    await _saveAll();
+  }
+
+  Uint8List? _decodeImage(dynamic image) {
+    try {
+      if (image is Map && image['data'] != null) {
+        return base64Decode(image['data'].toString());
+      }
+      if (image is String && image.isNotEmpty) {
+        return base64Decode(image);
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  List<String> _makePages(String text) {
+    const maxChars = 1550;
+    final cleaned = text.trim();
+    if (cleaned.isEmpty) return <String>[''];
+    final words = cleaned.split(RegExp(r'\s+'));
+    final pages = <String>[];
+    final buf = StringBuffer();
+    for (final w in words) {
+      if (buf.length + w.length + 1 > maxChars && buf.isNotEmpty) {
+        pages.add(buf.toString().trim());
+        buf.clear();
+      }
+      if (buf.isNotEmpty) buf.write(' ');
+      buf.write(w);
+    }
+    if (buf.isNotEmpty) pages.add(buf.toString().trim());
+    return pages.isEmpty ? <String>[''] : pages;
+  }
+
+  List<_FlipSheetData> _buildFlipBookSheets() {
+    final title = _titleController.text.trim().isEmpty
+        ? 'Untitled Novel'
+        : _titleController.text.trim();
+    final subtitle = _subtitleController.text.trim();
+    final author = _authorController.text.trim();
+    final endNote = _endNoteController.text.trim().isEmpty
+        ? 'THE END'
+        : _endNoteController.text.trim();
+    final coverBytes = _decodeImage(_book?['coverImage']);
+
+    final sheets = <_FlipSheetData>[
+      _FlipSheetData.cover(
+        title: title,
+        subtitle: subtitle,
+        author: author,
+        coverImage: coverBytes,
+      ),
+    ];
+
+    int pageCounter = 1;
+    for (final chapter in _chapters) {
+      final chapterTitle = (chapter['title'] ?? 'Chapter').toString();
+      final pages = _makePages((chapter['body'] ?? '').toString());
+      for (var i = 0; i < pages.length; i++) {
+        sheets.add(
+          _FlipSheetData.chapter(
+            chapterTitle: i == 0 ? chapterTitle : null,
+            body: pages[i],
+            pageNumber: pageCounter++,
+          ),
+        );
+      }
+      final images = List<dynamic>.from(
+        chapter['images'] as List<dynamic>? ?? <dynamic>[],
+      );
+      for (final img in images) {
+        final bytes = _decodeImage(img);
+        if (bytes != null && bytes.isNotEmpty) {
+          sheets.add(
+            _FlipSheetData.illustration(
+              caption: chapterTitle,
+              image: bytes,
+              pageNumber: pageCounter++,
+            ),
+          );
+        }
+      }
+    }
+
+    sheets.add(
+      _FlipSheetData.end(
+        title: title,
+        author: author,
+        endNote: endNote,
+      ),
+    );
+    return sheets;
+  }
+
+  Widget _buildFlipSheetWidget(_FlipSheetData sheet) {
+    final isCover = sheet.kind == _FlipKind.cover;
+    final isEnd = sheet.kind == _FlipKind.end;
+
+    return Container(
+      decoration: BoxDecoration(
+        color: isCover ? const Color(0xFF171513) : _authorPaper,
+        border: Border.all(
+          color: isCover
+              ? _authorGold.withValues(alpha: 0.72)
+              : const Color(0xFFD8D0C2),
+          width: 0.8,
+        ),
+        borderRadius: const BorderRadius.only(
+          topRight: Radius.circular(6),
+          bottomRight: Radius.circular(6),
+          topLeft: Radius.circular(2),
+          bottomLeft: Radius.circular(2),
+        ),
+      ),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(34, 38, 34, 28),
+            child: _flipSheetBody(sheet),
+          ),
+          if (!isCover && !isEnd)
+            IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.centerLeft,
+                    end: Alignment.centerRight,
+                    colors: <Color>[
+                      Colors.black.withValues(alpha: 0.13),
+                      Colors.transparent,
+                      Colors.white.withValues(alpha: 0.16),
+                    ],
+                    stops: const <double>[0, 0.08, 1],
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _flipSheetBody(_FlipSheetData sheet) {
+    switch (sheet.kind) {
+      case _FlipKind.cover:
+        return Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            if (sheet.image != null) ...[
+              Expanded(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: Image.memory(sheet.image!, fit: BoxFit.contain),
+                ),
+              ),
+              const SizedBox(height: 18),
+            ],
+            Text(
+              sheet.title,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontFamily: 'Georgia',
+                fontSize: 28,
+                fontWeight: FontWeight.bold,
+                color: _authorPaper,
+              ),
+            ),
+            if (sheet.subtitle.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                sheet.subtitle,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontFamily: 'Georgia',
+                  fontStyle: FontStyle.italic,
+                  fontSize: 14,
+                  color: _authorGold,
+                ),
+              ),
+            ],
+            if (sheet.author.isNotEmpty) ...[
+              const SizedBox(height: 20),
+              Text(
+                sheet.author.toUpperCase(),
+                style: const TextStyle(
+                  letterSpacing: 2.2,
+                  fontSize: 12,
+                  color: _authorMuted,
+                ),
+              ),
+            ],
+          ],
+        );
+      case _FlipKind.illustration:
+        return Column(
+          children: [
+            Expanded(
+              child: Image.memory(sheet.image!, fit: BoxFit.contain),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              sheet.caption,
+              style: const TextStyle(
+                fontFamily: 'Georgia',
+                fontStyle: FontStyle.italic,
+                color: _authorInk,
+                fontSize: 12,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              '${sheet.pageNumber ?? ''}',
+              style: const TextStyle(color: Colors.black54, fontSize: 11),
+            ),
+          ],
+        );
+      case _FlipKind.end:
+        return Center(
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Text(
+                sheet.body,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontFamily: 'Georgia',
+                  fontSize: 26,
+                  fontWeight: FontWeight.bold,
+                  letterSpacing: 2.5,
+                  color: _authorInk,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                sheet.title,
+                style: const TextStyle(
+                  fontFamily: 'Georgia',
+                  fontStyle: FontStyle.italic,
+                  color: Colors.black54,
+                ),
+              ),
+            ],
+          ),
+        );
+      case _FlipKind.chapter:
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (sheet.chapterTitle != null) ...[
+              Text(
+                sheet.chapterTitle!,
+                style: const TextStyle(
+                  fontFamily: 'Georgia',
+                  fontSize: 21,
+                  fontWeight: FontWeight.bold,
+                  color: _authorInk,
+                ),
+              ),
+              const SizedBox(height: 16),
+            ],
+            Expanded(
+              child: Text(
+                sheet.body,
+                textAlign: TextAlign.justify,
+                style: const TextStyle(
+                  fontFamily: 'Georgia',
+                  fontSize: 13.5,
+                  height: 1.75,
+                  color: _authorInk,
+                ),
+              ),
+            ),
+            Center(
+              child: Text(
+                '${sheet.pageNumber ?? ''}',
+                style: const TextStyle(color: Colors.black54, fontSize: 10.5),
+              ),
+            ),
+          ],
+        );
+    }
+  }
+
+  Future<void> _exportPdf() async {
+    if (_book == null) return;
+    _saveTimer?.cancel();
+    await _saveCurrentChapter();
+    await _saveAll();
+    if (!mounted) return;
+
+    try {
+      final doc = pw.Document();
+      final title = _titleController.text.trim().isEmpty
+          ? 'Untitled Novel'
+          : _titleController.text.trim();
+      final subtitle = _subtitleController.text.trim();
+      final author = _authorController.text.trim();
+      final endNote = _endNoteController.text.trim().isEmpty
+          ? 'THE END'
+          : _endNoteController.text.trim();
+      final coverBytes = _decodeImage(_book?['coverImage']);
+
+      doc.addPage(
+        pw.Page(
+          pageFormat: PdfPageFormat.a4,
+          margin: const pw.EdgeInsets.all(48),
+          build: (_) => pw.Container(
+            decoration: pw.BoxDecoration(
+              border: pw.Border.all(color: PdfColors.amber700, width: 1.5),
+            ),
+            padding: const pw.EdgeInsets.all(36),
+            child: pw.Column(
+              mainAxisAlignment: pw.MainAxisAlignment.center,
+              children: [
+                if (coverBytes != null) ...[
+                  pw.Expanded(
+                    child: pw.Image(
+                      pw.MemoryImage(coverBytes),
+                      fit: pw.BoxFit.contain,
+                    ),
+                  ),
+                  pw.SizedBox(height: 24),
+                ],
+                pw.Text(
+                  title,
+                  textAlign: pw.TextAlign.center,
+                  style: pw.TextStyle(
+                    fontSize: 30,
+                    fontWeight: pw.FontWeight.bold,
+                  ),
+                ),
+                if (subtitle.isNotEmpty) ...[
+                  pw.SizedBox(height: 10),
+                  pw.Text(
+                    subtitle,
+                    textAlign: pw.TextAlign.center,
+                    style: const pw.TextStyle(
+                      fontSize: 13,
+                      color: PdfColors.grey700,
+                    ),
+                  ),
+                ],
+                if (author.isNotEmpty) ...[
+                  pw.SizedBox(height: 24),
+                  pw.Text(
+                    author,
+                    style: const pw.TextStyle(fontSize: 14),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      );
+
+      int pageNum = 1;
+      for (final chapter in _chapters) {
+        final chapterTitle = (chapter['title'] ?? '').toString();
+        final pages = _makePages((chapter['body'] ?? '').toString());
+        for (var i = 0; i < pages.length; i++) {
+          doc.addPage(
+            pw.Page(
+              pageFormat: PdfPageFormat.a4,
+              margin: const pw.EdgeInsets.fromLTRB(60, 58, 60, 52),
+              build: (_) => pw.Column(
+                crossAxisAlignment: pw.CrossAxisAlignment.start,
+                children: [
+                  if (i == 0) ...[
+                    pw.Text(
+                      chapterTitle,
+                      style: pw.TextStyle(
+                        fontSize: 21,
+                        fontWeight: pw.FontWeight.bold,
+                      ),
+                    ),
+                    pw.SizedBox(height: 20),
+                  ],
+                  pw.Expanded(
+                    child: pw.Text(
+                      pages[i],
+                      textAlign: pw.TextAlign.justify,
+                      style: const pw.TextStyle(
+                        fontSize: 11.5,
+                        lineSpacing: 5.5,
+                      ),
+                    ),
+                  ),
+                  pw.Align(
+                    alignment: pw.Alignment.center,
+                    child: pw.Text(
+                      '${pageNum++}',
+                      style: const pw.TextStyle(
+                        fontSize: 9,
+                        color: PdfColors.grey600,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
+
+        final images = List<dynamic>.from(
+          chapter['images'] as List<dynamic>? ?? <dynamic>[],
+        );
+        for (final img in images) {
+          final bytes = _decodeImage(img);
+          if (bytes == null || bytes.isEmpty) continue;
+          try {
+            doc.addPage(
+              pw.Page(
+                pageFormat: PdfPageFormat.a4,
+                margin: const pw.EdgeInsets.all(42),
+                build: (_) => pw.Center(
+                  child: pw.Image(
+                    pw.MemoryImage(bytes),
+                    fit: pw.BoxFit.contain,
+                  ),
+                ),
+              ),
+            );
+          } catch (_) {}
+        }
+      }
+
+      doc.addPage(
+        pw.Page(
+          pageFormat: PdfPageFormat.a4,
+          build: (_) => pw.Center(
+            child: pw.Column(
+              mainAxisAlignment: pw.MainAxisAlignment.center,
+              children: [
+                pw.Text(
+                  endNote,
+                  style: pw.TextStyle(
+                    fontSize: 26,
+                    fontWeight: pw.FontWeight.bold,
+                    letterSpacing: 3,
+                  ),
+                ),
+                pw.SizedBox(height: 12),
+                pw.Text(
+                  title,
+                  style: const pw.TextStyle(
+                    fontSize: 13,
+                    color: PdfColors.grey700,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      await Printing.layoutPdf(
+        name: '$title.pdf',
+        onLayout: (_) => doc.save(),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      _message('PDF export failed.');
+    }
+  }
+
+  Future<void> _openExportSheet() async {
+    if (_book == null) return;
+    _saveTimer?.cancel();
+    await _saveCurrentChapter();
+    await _saveAll();
+    if (!mounted) return;
+
+    final mode = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: _authorSurface,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ListTile(
+              title: Text(
+                'Export Book',
+                style: TextStyle(
+                  fontWeight: FontWeight.bold,
+                  color: _authorGold,
+                ),
+              ),
+              subtitle: Text('Choose how you want to publish your novel'),
+            ),
+            ListTile(
+              leading: const Icon(
+                Icons.picture_as_pdf_outlined,
+                color: _authorGold,
+              ),
+              title: const Text('PDF Mode'),
+              subtitle: const Text(
+                'Print-ready novel with cover, chapters & end page',
+              ),
+              onTap: () => Navigator.pop(ctx, 'pdf'),
+            ),
+            ListTile(
+              leading: const Icon(
+                Icons.auto_stories_outlined,
+                color: _authorGold,
+              ),
+              title: const Text('Flip Book Mode'),
+              subtitle: const Text('Live realistic page-turning preview'),
+              onTap: () => Navigator.pop(ctx, 'flip'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (!mounted || mode == null) return;
+    if (mode == 'pdf') {
+      await _exportPdf();
+    } else {
+      setState(() {
+        _flipPageIndex = 0;
+        _flipPreview = true;
+      });
+    }
+  }
+
+  Widget _buildLibrary() {
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 1050),
+        child: ListView(
+          padding: const EdgeInsets.all(24),
+          children: [
+            Row(
+              children: [
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Novel Desk',
+                        style: TextStyle(
+                          fontFamily: 'Georgia',
+                          fontSize: 28,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      SizedBox(height: 4),
+                      Text(
+                        'Write, design cover & end pages, and export as PDF or Flip Book',
+                        style: TextStyle(color: _authorMuted, fontSize: 13),
+                      ),
+                    ],
+                  ),
+                ),
+                FilledButton.icon(
+                  onPressed: _createBook,
+                  icon: const Icon(Icons.add),
+                  label: const Text('New novel'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 22),
+            if (_books.isEmpty)
+              Container(
+                padding: const EdgeInsets.all(36),
+                decoration: BoxDecoration(
+                  color: _authorSurface,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: _authorBorder),
+                ),
+                child: const Column(
+                  children: [
+                    Icon(
+                      Icons.auto_stories_outlined,
+                      size: 52,
+                      color: _authorGold,
+                    ),
+                    SizedBox(height: 14),
+                    Text(
+                      'No novels yet',
+                      style: TextStyle(fontFamily: 'Georgia', fontSize: 18),
+                    ),
+                    SizedBox(height: 4),
+                    Text(
+                      'Create a book to start writing with a cover and end page.',
+                      style: TextStyle(color: _authorMuted),
+                    ),
+                  ],
+                ),
+              ),
+            ..._books.map((book) {
+              final chapters =
+                  book['chapters'] as List<dynamic>? ?? <dynamic>[];
+              return Card(
+                color: _authorSurface,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  side: const BorderSide(color: _authorBorder),
+                ),
+                child: ListTile(
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 10,
+                  ),
+                  leading: const CircleAvatar(
+                    backgroundColor: Color(0xFF2E261A),
+                    child: Icon(Icons.menu_book, color: _authorGold),
+                  ),
+                  title: Text(
+                    (book['title'] ?? 'Untitled').toString(),
+                    style: const TextStyle(
+                      fontFamily: 'Georgia',
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text('${chapters.length} chapters · Saved locally'),
+                  onTap: () => _openBook(book),
+                  trailing: PopupMenuButton<String>(
+                    onSelected: (v) {
+                      if (v == 'open') _openBook(book);
+                      if (v == 'delete') _deleteBook(book);
+                    },
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(value: 'open', child: Text('Open')),
+                      PopupMenuItem(value: 'delete', child: Text('Delete')),
+                    ],
+                  ),
+                ),
+              );
+            }),
+            const SizedBox(height: 20),
+            _storageIndicator(),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _storageIndicator() {
+    final percent = (_storageBytes / _authorStorageLimit).clamp(0.0, 1.0);
+    final high = percent >= 0.8;
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: _authorSurface,
+        border: Border.all(color: _authorBorder),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.storage, color: _authorGold, size: 18),
+              const SizedBox(width: 8),
+              const Expanded(child: Text('Local storage')),
+              Text('${(percent * 100).round()}%'),
+            ],
+          ),
+          const SizedBox(height: 8),
+          LinearProgressIndicator(
+            value: percent,
+            color: high ? Colors.orangeAccent : _authorGold,
+            backgroundColor: _authorBorder,
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '${(_storageBytes / (1024 * 1024)).toStringAsFixed(1)} MB / 30 MB',
+            style: const TextStyle(color: _authorMuted, fontSize: 11),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildEditor() {
+    final chapters = _chapters;
+    final images = List<dynamic>.from(
+      _currentChapter?['images'] as List<dynamic>? ?? <dynamic>[],
+    );
+    return Column(
+      children: [
+        _editorToolbar(),
+        Expanded(
+          child: Row(
+            children: [
+              if (_desktop) _chapterSidebar(chapters),
+              Expanded(
+                child: _flipPreview
+                    ? MagazineFlipBook(
+                        pages: _buildFlipBookSheets()
+                            .map(_buildFlipSheetWidget)
+                            .toList(),
+                        initialPage: _flipPageIndex,
+                        onPageChanged: (i) {
+                          setState(() => _flipPageIndex = i);
+                          HapticFeedback.selectionClick();
+                          widget.onPlayPageRustle?.call();
+                        },
+                      )
+                    : _writingArea(images),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _editorToolbar() {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: const BoxDecoration(
+        color: _authorSurface,
+        border: Border(bottom: BorderSide(color: _authorBorder)),
+      ),
+      child: Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          IconButton(
+            tooltip: 'Library',
+            onPressed: _backToLibrary,
+            icon: const Icon(Icons.arrow_back),
+          ),
+          SizedBox(
+            width: 185,
+            child: TextField(
+              controller: _titleController,
+              onChanged: (_) => _scheduleSave(),
+              style: const TextStyle(
+                fontFamily: 'Georgia',
+                fontWeight: FontWeight.bold,
+              ),
+              decoration: const InputDecoration(
+                hintText: 'Novel title',
+                isDense: true,
+                border: InputBorder.none,
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: 'Bold',
+            onPressed: () => setState(() => _bold = !_bold),
+            color: _bold ? _authorGold : null,
+            icon: const Icon(Icons.format_bold),
+          ),
+          IconButton(
+            tooltip: 'Italic',
+            onPressed: () => setState(() => _italic = !_italic),
+            color: _italic ? _authorGold : null,
+            icon: const Icon(Icons.format_italic),
+          ),
+          IconButton(
+            tooltip: 'Cover art',
+            onPressed: _pickCoverImage,
+            icon: const Icon(Icons.book_outlined),
+          ),
+          IconButton(
+            tooltip: 'Insert chapter image',
+            onPressed: _insertImage,
+            icon: const Icon(Icons.image_outlined),
+          ),
+          OutlinedButton.icon(
+            onPressed: () {
+              if (_flipPreview) {
+                setState(() => _flipPreview = false);
+              } else {
+                unawaited(_saveCurrentChapter().then((_) => _saveAll()));
+                setState(() {
+                  _flipPageIndex = 0;
+                  _flipPreview = true;
+                });
+              }
+            },
+            icon: Icon(
+              _flipPreview ? Icons.edit_outlined : Icons.auto_stories_outlined,
+            ),
+            label: Text(_flipPreview ? 'Editor' : 'Flip Preview'),
+          ),
+          FilledButton.icon(
+            onPressed: _openExportSheet,
+            icon: const Icon(Icons.ios_share),
+            label: const Text('Export'),
+          ),
+          if (_saving)
+            const SizedBox(
+              width: 15,
+              height: 15,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: _authorGold,
+              ),
+            )
+          else
+            const Text(
+              'Saved',
+              style: TextStyle(color: _authorMuted, fontSize: 11),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _chapterSidebar(List<Map<String, dynamic>> chapters) {
+    return Container(
+      width: 235,
+      decoration: const BoxDecoration(
+        color: _authorSurface,
+        border: Border(right: BorderSide(color: _authorBorder)),
+      ),
+      child: Column(
+        children: [
+          const Padding(
+            padding: EdgeInsets.fromLTRB(16, 16, 16, 8),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                'MANUSCRIPT',
+                style: TextStyle(
+                  color: _authorGold,
+                  letterSpacing: 1.6,
+                  fontSize: 11,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+          ),
+          Expanded(
+            child: ListView.builder(
+              itemCount: chapters.length,
+              itemBuilder: (_, idx) => ListTile(
+                selected: idx == _chapterIndex,
+                selectedTileColor: const Color(0xFF2E261A),
+                leading: Text(
+                  '${idx + 1}',
+                  style: const TextStyle(color: _authorGold),
+                ),
+                title: Text(
+                  (chapters[idx]['title'] ?? '').toString(),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontFamily: 'Georgia', fontSize: 13.5),
+                ),
+                onTap: () => _selectChapter(idx),
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: OutlinedButton.icon(
+              onPressed: _addChapter,
+              icon: const Icon(Icons.add),
+              label: const Text('Add chapter'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _writingArea(List<dynamic> images) {
+    final chapters = _chapters;
+    final coverBytes = _decodeImage(_book?['coverImage']);
+
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 880),
+        child: ListView(
+          padding: EdgeInsets.symmetric(
+            horizontal: _desktop ? 48 : 16,
+            vertical: 22,
+          ),
+          children: [
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: _authorSurface,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: _authorBorder),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(
+                        Icons.auto_stories,
+                        color: _authorGold,
+                        size: 18,
+                      ),
+                      const SizedBox(width: 8),
+                      const Expanded(
+                        child: Text(
+                          'Cover Page (1) & End Page',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w600,
+                            color: _authorGold,
+                          ),
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed: _pickCoverImage,
+                        icon: const Icon(Icons.upload, size: 16),
+                        label: Text(
+                          coverBytes == null ? 'Cover art' : 'Change art',
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _subtitleController,
+                          onChanged: (_) => _scheduleSave(),
+                          decoration: const InputDecoration(
+                            labelText: 'Cover subtitle',
+                            isDense: true,
+                            border: OutlineInputBorder(),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: TextField(
+                          controller: _authorController,
+                          onChanged: (_) => _scheduleSave(),
+                          decoration: const InputDecoration(
+                            labelText: 'Author name',
+                            isDense: true,
+                            border: OutlineInputBorder(),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: _endNoteController,
+                    onChanged: (_) => _scheduleSave(),
+                    decoration: const InputDecoration(
+                      labelText: 'End page text',
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+            if (!_desktop)
+              Row(
+                children: [
+                  Expanded(
+                    child: DropdownButton<int>(
+                      value: chapters.isEmpty ? null : _chapterIndex,
+                      isExpanded: true,
+                      items: List.generate(
+                        chapters.length,
+                        (idx) => DropdownMenuItem(
+                          value: idx,
+                          child:
+                              Text((chapters[idx]['title'] ?? '').toString()),
+                        ),
+                      ),
+                      onChanged: (v) {
+                        if (v != null) _selectChapter(v);
+                      },
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: _addChapter,
+                    icon: const Icon(Icons.add, color: _authorGold),
+                  ),
+                  IconButton(
+                    onPressed: _deleteChapter,
+                    icon: const Icon(Icons.delete_outline),
+                  ),
+                ],
+              ),
+            TextField(
+              controller: _chapterTitleController,
+              onChanged: (_) => _scheduleSave(),
+              style: const TextStyle(
+                fontFamily: 'Georgia',
+                fontSize: 26,
+                fontWeight: FontWeight.w700,
+              ),
+              decoration: const InputDecoration(
+                hintText: 'Chapter title',
+                border: InputBorder.none,
+              ),
+            ),
+            const Divider(color: _authorBorder),
+            TextField(
+              controller: _bodyController,
+              onChanged: (_) => _scheduleSave(),
+              minLines: 18,
+              maxLines: null,
+              keyboardType: TextInputType.multiline,
+              textAlignVertical: TextAlignVertical.top,
+              style: TextStyle(
+                fontFamily: 'Georgia',
+                fontSize: 16.5,
+                height: 1.85,
+                fontWeight: _bold ? FontWeight.bold : FontWeight.normal,
+                fontStyle: _italic ? FontStyle.italic : FontStyle.normal,
+                color: const Color(0xFFECE7DF),
+              ),
+              decoration: const InputDecoration(
+                hintText: 'Write your novel here...',
+                border: InputBorder.none,
+              ),
+            ),
+            if (images.isNotEmpty) ...[
+              const Divider(color: _authorBorder),
+              const Text(
+                'Chapter illustrations',
+                style: TextStyle(
+                  color: _authorGold,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 12,
+                runSpacing: 12,
+                children: List.generate(images.length, (idx) {
+                  final bytes = _decodeImage(images[idx]);
+                  if (bytes == null) return const SizedBox.shrink();
+                  return Stack(
+                    children: [
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(9),
+                        child: Image.memory(
+                          bytes,
+                          width: 150,
+                          height: 120,
+                          fit: BoxFit.cover,
+                        ),
+                      ),
+                      Positioned(
+                        right: 4,
+                        top: 4,
+                        child: IconButton(
+                          onPressed: () => _removeImage(idx),
+                          icon: const Icon(
+                            Icons.close,
+                            color: Colors.white,
+                            size: 16,
+                          ),
+                          style: IconButton.styleFrom(
+                            backgroundColor: Colors.black87,
+                          ),
+                        ),
+                      ),
+                    ],
+                  );
+                }),
+              ),
+            ],
+            const SizedBox(height: 24),
+            Row(
+              children: [
+                OutlinedButton.icon(
+                  onPressed: _addChapter,
+                  icon: const Icon(Icons.add),
+                  label: const Text('Add chapter'),
+                ),
+                const Spacer(),
+                IconButton(
+                  onPressed: _deleteChapter,
+                  icon: const Icon(
+                    Icons.delete_outline,
+                    color: Colors.redAccent,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: _authorBlack,
+      appBar: _book == null
+          ? AppBar(
+              backgroundColor: _authorBlack,
+              title: const Text('Chithrika Author'),
+              leading: IconButton(
+                icon: const Icon(Icons.arrow_back),
+                onPressed: () => Navigator.pop(context),
+              ),
+            )
+          : null,
+      body: SafeArea(
+        child: _loading
+            ? const Center(
+                child: CircularProgressIndicator(color: _authorGold),
+              )
+            : _book == null
+                ? _buildLibrary()
+                : _buildEditor(),
+      ),
+    );
+  }
+}
+
+enum _FlipKind { cover, chapter, illustration, end }
+
+class _FlipSheetData {
+  const _FlipSheetData._({
+    required this.kind,
+    this.title = '',
+    this.subtitle = '',
+    this.author = '',
+    this.chapterTitle,
+    this.body = '',
+    this.caption = '',
+    this.pageNumber,
+    this.image,
+  });
+
+  factory _FlipSheetData.cover({
+    required String title,
+    required String subtitle,
+    required String author,
+    Uint8List? coverImage,
+  }) =>
+      _FlipSheetData._(
+        kind: _FlipKind.cover,
+        title: title,
+        subtitle: subtitle,
+        author: author,
+        image: coverImage,
+      );
+
+  factory _FlipSheetData.chapter({
+    String? chapterTitle,
+    required String body,
+    required int pageNumber,
+  }) =>
+      _FlipSheetData._(
+        kind: _FlipKind.chapter,
+        chapterTitle: chapterTitle,
+        body: body,
+        pageNumber: pageNumber,
+      );
+
+  factory _FlipSheetData.illustration({
+    required String caption,
+    required Uint8List image,
+    required int pageNumber,
+  }) =>
+      _FlipSheetData._(
+        kind: _FlipKind.illustration,
+        caption: caption,
+        image: image,
+        pageNumber: pageNumber,
+      );
+
+  factory _FlipSheetData.end({
+    required String title,
+    required String author,
+    required String endNote,
+  }) =>
+      _FlipSheetData._(
+        kind: _FlipKind.end,
+        title: title,
+        author: author,
+        body: endNote,
+      );
+
+  final _FlipKind kind;
+  final String title, subtitle, author, body, caption;
+  final String? chapterTitle;
+  final int? pageNumber;
+  final Uint8List? image;
+}
