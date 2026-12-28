@@ -51,6 +51,9 @@ export interface Env {
   BOOKS: R2BucketLike;
   DB: D1DatabaseLike;
   PUBLIC_ORIGIN?: string;
+  ADMIN_ORIGIN?: string;
+  ALLOWED_ORIGINS?: string;
+  ADMIN_PASSCODE?: string;
   MAX_PACKAGE_BYTES?: string;
   MAX_COVER_BYTES?: string;
   STORAGE_QUOTA_BYTES?: string;
@@ -61,6 +64,7 @@ const DEFAULT_PUBLIC_ORIGIN = 'https://chithrika.netlify.app';
 const SAFE_PAPER_TONES = new Set(['obsidian', 'warm-ink', 'parchment', 'ivory', 'coffee']);
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const AUTHOR_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const ADMIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const SHARE_TOKEN_PATTERN = /^[a-zA-Z0-9_-]{16,80}$/;
 
 let extensionTablesReady = false;
@@ -127,7 +131,18 @@ function getCorsHeaders(
   request: Request,
   env: Env
 ): { headers: Record<string, string>; originAllowed: boolean } {
-  const allowedOrigin = normalizeOrigin(env.PUBLIC_ORIGIN || DEFAULT_PUBLIC_ORIGIN);
+  const allowedSet = new Set<string>();
+  const addOrigins = (raw?: string) => {
+    if (!raw) return;
+    for (const part of raw.split(',')) {
+      const normalized = normalizeOrigin(part);
+      if (normalized) allowedSet.add(normalized);
+    }
+  };
+  addOrigins(env.PUBLIC_ORIGIN || DEFAULT_PUBLIC_ORIGIN);
+  addOrigins(env.ADMIN_ORIGIN);
+  addOrigins(env.ALLOWED_ORIGINS);
+
   const origin = normalizeOrigin(request.headers.get('Origin') || '');
 
   const headers: Record<string, string> = {
@@ -144,9 +159,9 @@ function getCorsHeaders(
     return { headers, originAllowed: true };
   }
 
-  const allowed = origin === allowedOrigin;
+  const allowed = allowedSet.has(origin);
   if (allowed) {
-    headers['Access-Control-Allow-Origin'] = allowedOrigin;
+    headers['Access-Control-Allow-Origin'] = origin;
   }
   return { headers, originAllowed: allowed };
 }
@@ -475,11 +490,120 @@ async function ensureExtensionTables(env: Env): Promise<void> {
       last_viewed_at TEXT NOT NULL,
       PRIMARY KEY (book_id, ip_hash, page_index)
     )`,
+    `CREATE TABLE IF NOT EXISTS admin_sessions (
+      token_hash TEXT PRIMARY KEY,
+      expires_at INTEGER NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS platform_controls (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      service_paused INTEGER NOT NULL DEFAULT 0,
+      uploads_paused INTEGER NOT NULL DEFAULT 0,
+      pause_message TEXT NOT NULL DEFAULT 'Chithrika publishing is temporarily paused for maintenance.',
+      storage_alert_percent INTEGER NOT NULL DEFAULT 80,
+      storage_stop_percent INTEGER NOT NULL DEFAULT 95,
+      auto_stop_on_storage INTEGER NOT NULL DEFAULT 1,
+      storage_quota_override_bytes INTEGER,
+      updated_at TEXT NOT NULL
+    )`,
+    `INSERT OR IGNORE INTO platform_controls (
+      id, service_paused, uploads_paused, pause_message,
+      storage_alert_percent, storage_stop_percent, auto_stop_on_storage,
+      storage_quota_override_bytes, updated_at
+    ) VALUES (
+      1, 0, 0, 'Chithrika publishing is temporarily paused for maintenance.',
+      80, 95, 1, NULL, '1970-01-01T00:00:00.000Z'
+    )`,
   ];
   for (const sql of statements) {
     await env.DB.prepare(sql).run();
   }
   extensionTablesReady = true;
+}
+
+interface PlatformControls {
+  servicePaused: boolean;
+  uploadsPaused: boolean;
+  pauseMessage: string;
+  storageAlertPercent: number;
+  storageStopPercent: number;
+  autoStopOnStorage: boolean;
+  storageQuotaOverrideBytes: number | null;
+  updatedAt: string;
+}
+
+async function getPlatformControls(env: Env): Promise<PlatformControls> {
+  const row = await env.DB.prepare('SELECT * FROM platform_controls WHERE id = 1')
+    .first<Record<string, unknown>>()
+    .catch(() => null);
+  const overrideRaw = row?.storage_quota_override_bytes;
+  const overrideBytes =
+    typeof overrideRaw === 'number' && Number.isFinite(overrideRaw) && overrideRaw > 0
+      ? Math.round(overrideRaw)
+      : null;
+  return {
+    servicePaused: Number(row?.service_paused || 0) === 1,
+    uploadsPaused: Number(row?.uploads_paused || 0) === 1,
+    pauseMessage:
+      cleanText(row?.pause_message, 240) ||
+      'Chithrika publishing is temporarily paused for maintenance.',
+    storageAlertPercent: Math.max(10, Math.min(99, Number(row?.storage_alert_percent || 80))),
+    storageStopPercent: Math.max(20, Math.min(100, Number(row?.storage_stop_percent || 95))),
+    autoStopOnStorage: row ? Number(row.auto_stop_on_storage) !== 0 : true,
+    storageQuotaOverrideBytes: overrideBytes,
+    updatedAt: String(row?.updated_at || new Date(0).toISOString()),
+  };
+}
+
+async function isAdminAuthorized(request: Request, env: Env): Promise<boolean> {
+  const token = extractBearer(request);
+  if (!token || !token.startsWith('adm_')) return false;
+  const tokenHash = await sha256Hex(new TextEncoder().encode(token));
+  const session = await env.DB.prepare(
+    'SELECT expires_at FROM admin_sessions WHERE token_hash = ?'
+  )
+    .bind(tokenHash)
+    .first<{ expires_at: number }>();
+  if (!session) return false;
+  if (Date.now() > Number(session.expires_at)) {
+    await env.DB.prepare('DELETE FROM admin_sessions WHERE token_hash = ?').bind(tokenHash).run();
+    return false;
+  }
+  return true;
+}
+
+async function hardDeleteBookAndFiles(
+  env: Env,
+  bookId: string
+): Promise<{ deleted: boolean; freedBytes: number; deletedKeys: string[]; error?: string }> {
+  const row = await env.DB.prepare('SELECT * FROM books WHERE id = ?')
+    .bind(bookId)
+    .first<BookRow>();
+  if (!row) {
+    return { deleted: false, freedBytes: 0, deletedKeys: [], error: 'Book not found.' };
+  }
+  const deletedKeys: string[] = [];
+  if (row.package_key) {
+    await env.BOOKS.delete(row.package_key);
+    deletedKeys.push(row.package_key);
+  }
+  if (row.cover_key) {
+    await env.BOOKS.delete(row.cover_key);
+    deletedKeys.push(row.cover_key);
+  }
+  await env.DB.prepare('DELETE FROM book_page_views WHERE book_id = ?').bind(bookId).run();
+  await env.DB.prepare('DELETE FROM book_viewers WHERE book_id = ?').bind(bookId).run();
+  await env.DB.prepare('DELETE FROM book_extra WHERE book_id = ?').bind(bookId).run();
+  await env.DB.prepare('DELETE FROM books WHERE id = ?').bind(bookId).run();
+  await env.DB.prepare(
+    'DELETE FROM authors WHERE slug = ? AND NOT EXISTS (SELECT 1 FROM books WHERE author_slug = ?)'
+  )
+    .bind(row.author_slug, row.author_slug)
+    .run();
+  return {
+    deleted: true,
+    freedBytes: Number(row.encrypted_size_bytes || 0),
+    deletedKeys,
+  };
 }
 
 interface BookExtraRow {
@@ -1098,6 +1222,11 @@ export default {
       // GET /api/publish/private/:token — direct smooth private link reader (NO decrypt key!)
       const privateMatch = pathname.match(/^\/api\/publish\/private\/([^/]+)$/);
       if (request.method === 'GET' && privateMatch) {
+        await ensureExtensionTables(env);
+        const controls = await getPlatformControls(env);
+        if (controls.servicePaused) {
+          return jsonResponse({ error: controls.pauseMessage, servicePaused: true }, 503, cors);
+        }
         if (!checkRateLimit('private-read', ip, 90, 60_000)) {
           return jsonResponse({ error: 'Too many requests.' }, 429, cors);
         }
@@ -1358,15 +1487,455 @@ export default {
         }
       }
 
+      // ============================================================
+      // ADMIN PORTAL ROUTES (/api/publish/admin/*)
+      // Protected by ADMIN_PASSCODE Worker secret + adm_ session token
+      // ============================================================
+      if (pathname.startsWith('/api/publish/admin/')) {
+        await ensureExtensionTables(env);
+
+        // POST /api/publish/admin/login
+        if (request.method === 'POST' && pathname === '/api/publish/admin/login') {
+          if (!checkRateLimit('admin-login', ip, 8, 10 * 60_000)) {
+            return jsonResponse({ error: 'Too many login attempts. Please wait.' }, 429, cors);
+          }
+          const configuredPasscode = (env.ADMIN_PASSCODE || '').trim();
+          if (!configuredPasscode) {
+            return jsonResponse(
+              {
+                error:
+                  'ADMIN_PASSCODE secret is not configured on this Worker. Set it in Cloudflare Dashboard -> Workers -> Settings -> Variables & Secrets (or run: npx wrangler secret put ADMIN_PASSCODE).',
+              },
+              503,
+              cors
+            );
+          }
+          const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+          const provided = typeof body.passcode === 'string' ? body.passcode : '';
+          if (!provided || !(await timingSafeEqualDigestStrings(provided, configuredPasscode))) {
+            return jsonResponse({ error: 'Invalid admin passcode.' }, 401, cors);
+          }
+          const token = randomToken('adm', 32);
+          const tokenHash = await sha256Hex(new TextEncoder().encode(token));
+          const expiresAt = Date.now() + ADMIN_SESSION_TTL_MS;
+          await env.DB.prepare(
+            'INSERT INTO admin_sessions (token_hash, expires_at) VALUES (?, ?)'
+          )
+            .bind(tokenHash, expiresAt)
+            .run();
+          return jsonResponse({ token, expiresAt }, 200, cors);
+        }
+
+        // All remaining admin routes require valid Bearer adm_ session
+        if (!(await isAdminAuthorized(request, env))) {
+          return jsonResponse({ error: 'Admin authentication required.' }, 401, cors);
+        }
+
+        // POST /api/publish/admin/logout
+        if (request.method === 'POST' && pathname === '/api/publish/admin/logout') {
+          const token = extractBearer(request);
+          if (token) {
+            const tokenHash = await sha256Hex(new TextEncoder().encode(token));
+            await env.DB.prepare('DELETE FROM admin_sessions WHERE token_hash = ?')
+              .bind(tokenHash)
+              .run();
+          }
+          return jsonResponse({ ok: true }, 200, cors);
+        }
+
+        // GET /api/publish/admin/overview
+        if (request.method === 'GET' && pathname === '/api/publish/admin/overview') {
+          const controls = await getPlatformControls(env);
+          const usedBytes = await getTotalStorageUsed(env);
+          const effectiveQuotaBytes = controls.storageQuotaOverrideBytes || STORAGE_QUOTA_BYTES;
+          const usedPercent =
+            effectiveQuotaBytes > 0
+              ? Number(((usedBytes / effectiveQuotaBytes) * 100).toFixed(2))
+              : 0;
+          const alertActive = usedPercent >= controls.storageAlertPercent;
+          const stopActive =
+            controls.autoStopOnStorage && usedPercent >= controls.storageStopPercent;
+
+          const booksSummary = await env.DB.prepare(
+            `SELECT
+               COUNT(*) AS total_books,
+               SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END) AS published_books,
+               SUM(CASE WHEN status = 'unpublished' THEN 1 ELSE 0 END) AS unpublished_books,
+               SUM(CASE WHEN visibility = 'public' THEN 1 ELSE 0 END) AS public_books,
+               SUM(CASE WHEN visibility = 'unlisted' THEN 1 ELSE 0 END) AS private_books
+             FROM books`
+          ).first<Record<string, number>>();
+          const authorCount = await env.DB.prepare(
+            'SELECT COUNT(*) AS total_authors FROM authors'
+          ).first<{ total_authors: number }>();
+          const statsRow = await env.DB.prepare(
+            'SELECT * FROM platform_stats WHERE id = 1'
+          ).first<Record<string, number>>();
+          const viewerCount = await env.DB.prepare(
+            'SELECT COUNT(*) AS total_unique_viewers FROM book_viewers'
+          ).first<{ total_unique_viewers: number }>();
+          const pagesCount = await env.DB.prepare(
+            'SELECT COUNT(*) AS total_pages_seen FROM book_page_views'
+          ).first<{ total_pages_seen: number }>();
+
+          const alerts: Array<{ level: 'warning' | 'critical'; code: string; message: string }> = [];
+          if (controls.servicePaused) {
+            alerts.push({
+              level: 'critical',
+              code: 'service_paused',
+              message: `Public reading & uploads are manually stopped: "${controls.pauseMessage}"`,
+            });
+          } else if (controls.uploadsPaused) {
+            alerts.push({
+              level: 'warning',
+              code: 'uploads_paused',
+              message: 'New publishing & uploads are paused (existing books remain readable).',
+            });
+          }
+          if (stopActive) {
+            alerts.push({
+              level: 'critical',
+              code: 'storage_stop_reached',
+              message: `Storage reached ${usedPercent}% (stop threshold: ${controls.storageStopPercent}%). New uploads are automatically blocked.`,
+            });
+          } else if (alertActive) {
+            alerts.push({
+              level: 'warning',
+              code: 'storage_alert_reached',
+              message: `Storage reached ${usedPercent}% (alert threshold: ${controls.storageAlertPercent}%). Delete old files or raise your quota soon.`,
+            });
+          }
+
+          return jsonResponse(
+            {
+              storage: {
+                usedBytes,
+                quotaBytes: STORAGE_QUOTA_BYTES,
+                effectiveQuotaBytes,
+                usedPercent,
+                alertPercent: controls.storageAlertPercent,
+                stopPercent: controls.storageStopPercent,
+                alertActive,
+                stopActive,
+                autoStopOnStorage: controls.autoStopOnStorage,
+              },
+              counts: {
+                totalBooks: Number(booksSummary?.total_books || 0),
+                publishedBooks: Number(booksSummary?.published_books || 0),
+                unpublishedBooks: Number(booksSummary?.unpublished_books || 0),
+                publicBooks: Number(booksSummary?.public_books || 0),
+                privateBooks: Number(booksSummary?.private_books || 0),
+                totalAuthors: Number(authorCount?.total_authors || 0),
+                totalUploads: Number(statsRow?.total_uploads || 0),
+                totalReadRequests: Number(statsRow?.total_read_requests || 0),
+                failedUploads: Number(statsRow?.failed_uploads || 0),
+                totalUniqueViewers: Number(viewerCount?.total_unique_viewers || 0),
+                totalPagesSeen: Number(pagesCount?.total_pages_seen || 0),
+              },
+              controls,
+              alerts,
+            },
+            200,
+            cors
+          );
+        }
+
+        // PATCH /api/publish/admin/controls
+        if (request.method === 'PATCH' && pathname === '/api/publish/admin/controls') {
+          const current = await getPlatformControls(env);
+          const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+          const servicePaused =
+            typeof body.servicePaused === 'boolean' ? body.servicePaused : current.servicePaused;
+          const uploadsPaused =
+            typeof body.uploadsPaused === 'boolean' ? body.uploadsPaused : current.uploadsPaused;
+          const pauseMessage =
+            typeof body.pauseMessage === 'string'
+              ? cleanText(body.pauseMessage, 240) || current.pauseMessage
+              : current.pauseMessage;
+          const storageAlertPercent =
+            typeof body.storageAlertPercent === 'number' && Number.isFinite(body.storageAlertPercent)
+              ? Math.max(10, Math.min(99, Math.round(body.storageAlertPercent)))
+              : current.storageAlertPercent;
+          const storageStopPercentRaw =
+            typeof body.storageStopPercent === 'number' && Number.isFinite(body.storageStopPercent)
+              ? Math.max(20, Math.min(100, Math.round(body.storageStopPercent)))
+              : current.storageStopPercent;
+          const storageStopPercent = Math.max(storageAlertPercent, storageStopPercentRaw);
+          const autoStopOnStorage =
+            typeof body.autoStopOnStorage === 'boolean'
+              ? body.autoStopOnStorage
+              : current.autoStopOnStorage;
+          let storageQuotaOverrideBytes = current.storageQuotaOverrideBytes;
+          if (body.storageQuotaOverrideBytes === null) {
+            storageQuotaOverrideBytes = null;
+          } else if (
+            typeof body.storageQuotaOverrideBytes === 'number' &&
+            Number.isFinite(body.storageQuotaOverrideBytes) &&
+            body.storageQuotaOverrideBytes >= 10 * 1024 * 1024
+          ) {
+            storageQuotaOverrideBytes = Math.round(body.storageQuotaOverrideBytes);
+          }
+
+          const now = new Date().toISOString();
+          await env.DB.prepare(
+            `UPDATE platform_controls SET
+               service_paused = ?, uploads_paused = ?, pause_message = ?,
+               storage_alert_percent = ?, storage_stop_percent = ?,
+               auto_stop_on_storage = ?, storage_quota_override_bytes = ?, updated_at = ?
+             WHERE id = 1`
+          )
+            .bind(
+              servicePaused ? 1 : 0,
+              uploadsPaused ? 1 : 0,
+              pauseMessage,
+              storageAlertPercent,
+              storageStopPercent,
+              autoStopOnStorage ? 1 : 0,
+              storageQuotaOverrideBytes,
+              now
+            )
+            .run();
+
+          return jsonResponse({ controls: await getPlatformControls(env) }, 200, cors);
+        }
+
+        // GET /api/publish/admin/storage/files (largest files first for cleanup)
+        if (request.method === 'GET' && pathname === '/api/publish/admin/storage/files') {
+          const res = await env.DB.prepare(
+            `SELECT id, title, author_display_name, status, visibility, package_key, cover_key,
+                    cover_mime, encrypted_size_bytes, page_count, chapter_count, updated_at, published_at
+             FROM books ORDER BY encrypted_size_bytes DESC, updated_at DESC`
+          ).all<Record<string, unknown>>();
+          const usedBytes = await getTotalStorageUsed(env);
+          const files = (res.results || []).map((r) => ({
+            bookId: String(r.id),
+            title: String(r.title),
+            authorName: String(r.author_display_name),
+            status: String(r.status),
+            visibility: r.visibility === 'unlisted' ? 'private' : 'public',
+            packageKey: String(r.package_key || ''),
+            coverKey: String(r.cover_key || ''),
+            coverMime: String(r.cover_mime || ''),
+            sizeBytes: Number(r.encrypted_size_bytes || 0),
+            pageCount: Number(r.page_count || 0),
+            chapterCount: Number(r.chapter_count || 0),
+            publishedAt: String(r.published_at || ''),
+            updatedAt: String(r.updated_at || ''),
+          }));
+          return jsonResponse({ usedBytes, totalFiles: files.length, files }, 200, cors);
+        }
+
+        // GET /api/publish/admin/books
+        if (request.method === 'GET' && pathname === '/api/publish/admin/books') {
+          const q = cleanText(url.searchParams.get('q'), 100).toLowerCase();
+          const statusFilter = cleanText(url.searchParams.get('status'), 20);
+          const visFilter = cleanText(url.searchParams.get('visibility'), 20);
+          const modFilter = cleanText(url.searchParams.get('moderation'), 20);
+          const sort = cleanText(url.searchParams.get('sort'), 20) || 'newest';
+
+          const res = await env.DB.prepare('SELECT * FROM books ORDER BY updated_at DESC').all<BookRow>();
+          const items = [];
+          for (const row of res.results || []) {
+            const extra = await getBookExtra(env, row.id);
+            const isPrivate = Boolean(extra?.is_private || row.visibility === 'unlisted');
+            const modStatus = String(row.moderation_status || 'approved');
+            if (statusFilter && row.status !== statusFilter) continue;
+            if (visFilter === 'private' && !isPrivate) continue;
+            if (visFilter === 'public' && isPrivate) continue;
+            if (modFilter && modStatus !== modFilter) continue;
+            if (q) {
+              const hay = `${row.id} ${row.title} ${row.description} ${row.author_display_name} ${row.category} ${row.language}`.toLowerCase();
+              if (!hay.includes(q)) continue;
+            }
+            const analytics = await getBookAnalytics(env, row.id);
+            items.push({
+              ...enrichBook(row, extra, analytics),
+              isPrivate,
+              moderationStatus: modStatus,
+              isFeatured: Number(row.is_featured || 0) === 1,
+              packageKey: row.package_key,
+              coverKey: row.cover_key,
+              shareToken: extra?.share_token || undefined,
+              readUrl: buildShareUrl(env, row.id, isPrivate, extra?.share_token || null),
+              analytics,
+            });
+          }
+
+          if (sort === 'largest') {
+            items.sort((a, b) => b.encryptedSizeBytes - a.encryptedSizeBytes);
+          } else if (sort === 'most_read') {
+            items.sort((a, b) => (b.analytics?.totalViews || 0) - (a.analytics?.totalViews || 0));
+          } else if (sort === 'oldest') {
+            items.sort((a, b) => Date.parse(a.publishedAt) - Date.parse(b.publishedAt));
+          }
+
+          return jsonResponse({ books: items, total: items.length }, 200, cors);
+        }
+
+        // POST /api/publish/admin/books/bulk-delete
+        if (request.method === 'POST' && pathname === '/api/publish/admin/books/bulk-delete') {
+          const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+          const ids = (Array.isArray(body.bookIds) ? body.bookIds : [])
+            .map((v) => cleanText(v, 64))
+            .filter((v) => ID_PATTERN.test(v))
+            .slice(0, 50);
+          if (ids.length === 0) {
+            return jsonResponse({ error: 'Provide at least one valid bookId.' }, 400, cors);
+          }
+          let deletedCount = 0;
+          let freedBytes = 0;
+          const failedIds: string[] = [];
+          for (const id of ids) {
+            const out = await hardDeleteBookAndFiles(env, id);
+            if (out.deleted) {
+              deletedCount += 1;
+              freedBytes += out.freedBytes;
+            } else {
+              failedIds.push(id);
+            }
+          }
+          return jsonResponse({ deletedCount, freedBytes, failedIds }, 200, cors);
+        }
+
+        // PATCH / DELETE /api/publish/admin/books/:bookId
+        const adminBookMatch = pathname.match(/^\/api\/publish\/admin\/books\/([^/]+)$/);
+        if (adminBookMatch) {
+          const bookId = decodeURIComponent(adminBookMatch[1]);
+          if (!ID_PATTERN.test(bookId)) {
+            return jsonResponse({ error: 'Invalid book ID.' }, 400, cors);
+          }
+
+          if (request.method === 'DELETE') {
+            const out = await hardDeleteBookAndFiles(env, bookId);
+            if (!out.deleted) {
+              return jsonResponse({ error: out.error || 'Book not found.' }, 404, cors);
+            }
+            return jsonResponse(out, 200, cors);
+          }
+
+          if (request.method === 'PATCH') {
+            const row = await env.DB.prepare('SELECT * FROM books WHERE id = ?')
+              .bind(bookId)
+              .first<BookRow>();
+            if (!row) {
+              return jsonResponse({ error: 'Book not found.' }, 404, cors);
+            }
+            const extra = await getBookExtra(env, bookId);
+            const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+            const nextStatus =
+              body.status === 'published' || body.status === 'unpublished'
+                ? body.status
+                : row.status;
+            const nextMod =
+              body.moderationStatus === 'approved' ||
+              body.moderationStatus === 'pending' ||
+              body.moderationStatus === 'removed'
+                ? body.moderationStatus
+                : String(row.moderation_status || 'approved');
+            const nextFeatured =
+              typeof body.isFeatured === 'boolean'
+                ? body.isFeatured
+                  ? 1
+                  : 0
+                : Number(row.is_featured || 0);
+            const isPrivate =
+              body.visibility === 'private' || body.visibility === 'unlisted'
+                ? true
+                : body.visibility === 'public'
+                  ? false
+                  : Boolean(extra?.is_private || row.visibility === 'unlisted');
+            const nextVis: 'public' | 'unlisted' = isPrivate ? 'unlisted' : 'public';
+            const now = new Date().toISOString();
+
+            let shareToken = extra?.share_token || null;
+            if (isPrivate && (!shareToken || body.regenerateShareToken === true)) {
+              shareToken = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(24)));
+            } else if (!isPrivate) {
+              shareToken = null;
+            }
+
+            await env.DB.prepare(
+              `UPDATE books SET status = ?, moderation_status = ?, is_featured = ?,
+               visibility = ?, updated_at = ? WHERE id = ?`
+            )
+              .bind(nextStatus, nextMod, nextFeatured, nextVis, now, bookId)
+              .run();
+
+            await env.DB.prepare(
+              `INSERT INTO book_extra (book_id, owner_id, is_private, share_token, content_format, paper_theme, subtitle, end_note, pricing_mode, price_cents, currency, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(book_id) DO UPDATE SET
+                 is_private = excluded.is_private,
+                 share_token = excluded.share_token,
+                 updated_at = excluded.updated_at`
+            )
+              .bind(
+                bookId,
+                extra?.owner_id || null,
+                isPrivate ? 1 : 0,
+                shareToken,
+                extra?.content_format || 'plain-json',
+                extra?.paper_theme || 'ivory',
+                extra?.subtitle || '',
+                extra?.end_note || 'THE END',
+                extra?.pricing_mode || 'free',
+                Number(extra?.price_cents || 0),
+                extra?.currency || 'INR',
+                now
+              )
+              .run();
+
+            const updated = await env.DB.prepare('SELECT * FROM books WHERE id = ?')
+              .bind(bookId)
+              .first<BookRow>();
+            const updatedExtra = await getBookExtra(env, bookId);
+            const analytics = await getBookAnalytics(env, bookId);
+            return jsonResponse(
+              {
+                book: {
+                  ...enrichBook(updated!, updatedExtra, analytics),
+                  isPrivate,
+                  moderationStatus: nextMod,
+                  isFeatured: nextFeatured === 1,
+                  shareToken: shareToken || undefined,
+                  readUrl: buildShareUrl(env, bookId, isPrivate, shareToken),
+                },
+              },
+              200,
+              cors
+            );
+          }
+        }
+
+        return jsonResponse({ error: 'Admin endpoint not found.' }, 404, cors);
+      }
+
       // GET /api/publish/config
       if (request.method === 'GET' && pathname === '/api/publish/config') {
+        await ensureExtensionTables(env);
+        const controls = await getPlatformControls(env);
         const storageUsedBytes = await getTotalStorageUsed(env);
+        const effectiveQuotaBytes = controls.storageQuotaOverrideBytes || STORAGE_QUOTA_BYTES;
+        const usedPercent =
+          effectiveQuotaBytes > 0
+            ? Number(((storageUsedBytes / effectiveQuotaBytes) * 100).toFixed(2))
+            : 0;
         return jsonResponse(
           {
             maxPackageBytes: MAX_PACKAGE_BYTES,
             maxCoverBytes: MAX_COVER_BYTES,
-            storageQuotaBytes: STORAGE_QUOTA_BYTES,
+            storageQuotaBytes: effectiveQuotaBytes,
             storageUsedBytes,
+            storageUsedPercent: usedPercent,
+            storageAlertPercent: controls.storageAlertPercent,
+            storageStopPercent: controls.storageStopPercent,
+            storageAlertActive: usedPercent >= controls.storageAlertPercent,
+            storageStopActive:
+              controls.autoStopOnStorage && usedPercent >= controls.storageStopPercent,
+            servicePaused: controls.servicePaused,
+            uploadsPaused: controls.uploadsPaused,
+            pauseMessage:
+              controls.servicePaused || controls.uploadsPaused ? controls.pauseMessage : undefined,
             packageFormat: 'chithrika-cpbk',
             packageVersion: 1,
             cipher: 'AES-256-GCM',
@@ -1508,6 +2077,12 @@ export default {
         const sub = bookRoute[2];
         if (!ID_PATTERN.test(bookId)) {
           return jsonResponse({ error: 'Invalid book ID.' }, 400, cors);
+        }
+        if (request.method === 'GET' && (sub === 'content' || sub === 'package')) {
+          const controls = await getPlatformControls(env);
+          if (controls.servicePaused) {
+            return jsonResponse({ error: controls.pauseMessage, servicePaused: true }, 503, cors);
+          }
         }
         const row = await env.DB.prepare('SELECT * FROM books WHERE id = ?')
           .bind(bookId)
@@ -1698,6 +2273,15 @@ export default {
 
       // POST /api/publish/books — supports simple direct publishing (NO key/SHA needed) and legacy .cpbk
       if (request.method === 'POST' && pathname === '/api/publish/books') {
+        await ensureExtensionTables(env);
+        const controls = await getPlatformControls(env);
+        if (controls.servicePaused || controls.uploadsPaused) {
+          return jsonResponse(
+            { error: controls.pauseMessage, servicePaused: true },
+            503,
+            cors
+          );
+        }
         if (!checkRateLimit('publish', ip, 16, 10 * 60_000)) {
           return jsonResponse({ error: 'Too many publish attempts. Wait a moment.' }, 429, cors);
         }
@@ -1791,9 +2375,22 @@ export default {
         }
 
         const used = await getTotalStorageUsed(env);
-        if (used + storedBytes.byteLength > STORAGE_QUOTA_BYTES) {
+        const effectiveQuotaBytes = controls.storageQuotaOverrideBytes || STORAGE_QUOTA_BYTES;
+        const projectedPercent =
+          effectiveQuotaBytes > 0 ? ((used + storedBytes.byteLength) / effectiveQuotaBytes) * 100 : 0;
+        if (
+          used + storedBytes.byteLength > effectiveQuotaBytes ||
+          (controls.autoStopOnStorage && projectedPercent >= controls.storageStopPercent)
+        ) {
           await bumpFailedUpload(env);
-          return jsonResponse({ error: 'Storage quota reached.' }, 507, cors);
+          return jsonResponse(
+            {
+              error: `Storage limit reached (${controls.storageStopPercent}% safety cap). New uploads are temporarily paused.`,
+              storageStopped: true,
+            },
+            507,
+            cors
+          );
         }
 
         const bookId = `bk_${bytesToHex(crypto.getRandomValues(new Uint8Array(5)))}`;
@@ -2337,6 +2934,10 @@ export default {
         }
 
         if (request.method === 'PUT' && sub === 'edition') {
+          const controls = await getPlatformControls(env);
+          if (controls.servicePaused || controls.uploadsPaused) {
+            return jsonResponse({ error: controls.pauseMessage, servicePaused: true }, 503, cors);
+          }
           if (!checkRateLimit('manage-edition', ip, 10, 10 * 60_000)) {
             return jsonResponse({ error: 'Too many edition replacements. Wait a moment.' }, 429, cors);
           }

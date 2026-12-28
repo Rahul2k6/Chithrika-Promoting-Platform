@@ -151,3 +151,26 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_admin_sessions_expires_at
   ON admin_sessions (expires_at);
+
+-- Admin control panel settings: storage alert thresholds, auto-stop cap, and service pause switch
+CREATE TABLE IF NOT EXISTS platform_controls (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  service_paused INTEGER NOT NULL DEFAULT 0,
+  uploads_paused INTEGER NOT NULL DEFAULT 0,
+  pause_message TEXT NOT NULL DEFAULT 'Chithrika publishing is temporarily paused for maintenance.',
+  storage_alert_percent INTEGER NOT NULL DEFAULT 80,
+  storage_stop_percent INTEGER NOT NULL DEFAULT 95,
+  auto_stop_on_storage INTEGER NOT NULL DEFAULT 1,
+  storage_quota_override_bytes INTEGER,
+  updated_at TEXT NOT NULL
+);
+
+INSERT OR IGNORE INTO platform_controls (
+  id, service_paused, uploads_paused, pause_message,
+  storage_alert_percent, storage_stop_percent, auto_stop_on_storage,
+  storage_quota_override_bytes, updated_at
+) VALUES (
+  1, 0, 0, 'Chithrika publishing is temporarily paused for maintenance.',
+  80, 95, 1, NULL, '1970-01-01T00:00:00.000Z'
+);
+
