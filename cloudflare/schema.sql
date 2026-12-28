@@ -1,0 +1,87 @@
+-- Chithrika Publish — Phase 1 D1 Schema Migration (database: chithrika-db, binding: DB)
+-- Stores metadata, author records, publication status, and salted credential hashes ONLY.
+-- Never stores plaintext book content, decryption keys, or raw management/recovery tokens.
+-- Includes extensible moderation/feature columns for Phase 2 without destructive migrations.
+
+CREATE TABLE IF NOT EXISTS books (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL,
+  language TEXT NOT NULL,
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  visibility TEXT NOT NULL CHECK (visibility IN ('public', 'unlisted')),
+  status TEXT NOT NULL CHECK (status IN ('published', 'unpublished')),
+  moderation_status TEXT NOT NULL DEFAULT 'approved' CHECK (moderation_status IN ('approved', 'pending', 'removed')),
+  is_featured INTEGER NOT NULL DEFAULT 0,
+  edition INTEGER NOT NULL DEFAULT 1,
+  cover_version INTEGER NOT NULL DEFAULT 1,
+  page_count INTEGER NOT NULL DEFAULT 1,
+  chapter_count INTEGER NOT NULL DEFAULT 1,
+  encrypted_size_bytes INTEGER NOT NULL DEFAULT 0,
+  ciphertext_sha256 TEXT NOT NULL,
+  package_version INTEGER NOT NULL DEFAULT 1,
+  settings_json TEXT NOT NULL,
+  package_key TEXT NOT NULL,
+  cover_key TEXT NOT NULL,
+  cover_mime TEXT NOT NULL,
+  author_slug TEXT NOT NULL,
+  author_display_name TEXT NOT NULL,
+  author_bio TEXT,
+  author_preferred_method TEXT NOT NULL CHECK (author_preferred_method IN ('none', 'email', 'phone', 'whatsapp')),
+  author_public_email TEXT,
+  author_public_phone TEXT,
+  author_whatsapp_number TEXT,
+  author_social_json TEXT,
+  private_contact_hash TEXT,
+  management_token_hash TEXT NOT NULL,
+  recovery_code_hash TEXT NOT NULL,
+  published_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  read_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_books_public_discovery
+  ON books (status, visibility, moderation_status, published_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_books_popular
+  ON books (status, visibility, moderation_status, read_count DESC, published_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_books_category_language
+  ON books (category, language, status, visibility);
+
+CREATE INDEX IF NOT EXISTS idx_books_author_slug
+  ON books (author_slug, status, visibility, moderation_status);
+
+CREATE TABLE IF NOT EXISTS authors (
+  slug TEXT PRIMARY KEY,
+  display_name TEXT NOT NULL,
+  bio TEXT,
+  preferred_method TEXT NOT NULL DEFAULT 'none' CHECK (preferred_method IN ('none', 'email', 'phone', 'whatsapp')),
+  public_email TEXT,
+  public_phone TEXT,
+  whatsapp_number TEXT,
+  social_json TEXT,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS platform_stats (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  total_uploads INTEGER NOT NULL DEFAULT 0,
+  total_read_requests INTEGER NOT NULL DEFAULT 0,
+  failed_uploads INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+
+INSERT OR IGNORE INTO platform_stats (id, total_uploads, total_read_requests, failed_uploads, updated_at)
+VALUES (1, 0, 0, 0, '1970-01-01T00:00:00.000Z');
+
+-- Reserved for Phase 2 (separate admin portal authentication & moderation):
+-- Admin endpoints are NOT active during Phase 1.
+CREATE TABLE IF NOT EXISTS admin_sessions (
+  token_hash TEXT PRIMARY KEY,
+  expires_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_admin_sessions_expires_at
+  ON admin_sessions (expires_at);

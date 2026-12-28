@@ -1,0 +1,26 @@
+name = "chithrika-api"
+main = "worker.ts"
+compatibility_date = "2025-01-15"
+
+# Native Cloudflare R2 binding (existing bucket: chithrika)
+[[r2_buckets]]
+binding = "BOOKS"
+bucket_name = "chithrika"
+
+# Native Cloudflare D1 binding (existing database: chithrika-db)
+# Replace database_id with the exact ID shown in Cloudflare Dashboard -> D1 -> chithrika-db
+[[d1_databases]]
+binding = "DB"
+database_name = "chithrika-db"
+database_id = "REPLACE_WITH_CHITHRIKA_DB_ID"
+
+[vars]
+# Phase 1: Public website origin only.
+# Phase 2 admin origin (https://chithrika72.netlify.app) will be added after Phase 1 testing.
+PUBLIC_ORIGIN = "https://chithrika.netlify.app"
+MAX_PACKAGE_BYTES = "52428800"
+MAX_COVER_BYTES = "5242880"
+STORAGE_QUOTA_BYTES = "10737418240"
+
+# Phase 2 secret (configured later via `npx wrangler secret put ADMIN_PASSCODE`):
+# Never commit or expose secrets in frontend environment variables.

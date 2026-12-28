@@ -13,8 +13,17 @@ import { HeroSection } from './components/HeroSection';
 import { IntroSection } from './components/IntroSection';
 import { JourneySection } from './components/JourneySection';
 import { Navbar } from './components/Navbar';
+import { HomePublishSection } from './components/publish/HomePublishSection';
 import { TeamSection } from './components/TeamSection';
 import { WorkspaceSection } from './components/WorkspaceSection';
+import { useAppRoute } from './lib/router';
+import { AboutPage } from './pages/AboutPage';
+import { AuthorProfilePage, AuthorsDirectoryPage } from './pages/AuthorsPage';
+import { BookDetailPage } from './pages/BookDetailPage';
+import { ExploreBooksPage } from './pages/ExploreBooksPage';
+import { FlipbookReaderPage } from './pages/FlipbookReaderPage';
+import { ManagePublicationPage } from './pages/ManagePublicationPage';
+import { PublishPage } from './pages/PublishPage';
 
 function ScrollProgressRail() {
   const { scrollYProgress } = useScroll();
@@ -35,24 +44,85 @@ function ScrollProgressRail() {
 
 export default function App() {
   const [contactOpen, setContactOpen] = useState(false);
+  const { route, hash } = useAppRoute();
+
+  // Dedicated full-viewport reading experience without overlays or global chrome
+  if (route.name === 'read') {
+    return (
+      <MotionConfig reducedMotion="user">
+        <div className="min-h-screen bg-[#070605] text-[#F5F2EC]">
+          <FlipbookReaderPage bookId={route.bookId} hash={hash} />
+        </div>
+      </MotionConfig>
+    );
+  }
 
   return (
     <MotionConfig reducedMotion="user">
       <div className="min-h-screen bg-[#070605] text-[#F5F2EC]">
         <ScrollProgressRail />
-        <GoldenButterfliesFX />
-        <Navbar />
-        <main>
-          <IntroSection />
-          <HeroSection />
-          <JourneySection />
-          <WorkspaceSection />
-          <CineLinkSection />
-          <CreatorsSection />
-          <OfflinePhilosophySection />
-          <DownloadSection />
-          <TeamSection />
-        </main>
+        {route.name !== 'manage' && (
+          <GoldenButterfliesFX />
+        )}
+        <Navbar currentRoute={route} />
+
+        {route.name === 'home' && (
+          <main>
+            <IntroSection />
+            <HeroSection />
+            <HomePublishSection />
+            <JourneySection />
+            <WorkspaceSection />
+            <CineLinkSection />
+            <CreatorsSection />
+            <OfflinePhilosophySection />
+            <DownloadSection />
+            <TeamSection />
+          </main>
+        )}
+
+        {route.name === 'explore' && (
+          <main className="pt-16">
+            <ExploreBooksPage />
+          </main>
+        )}
+
+        {route.name === 'publish' && (
+          <main className="pt-16">
+            <PublishPage />
+          </main>
+        )}
+
+        {route.name === 'book-detail' && (
+          <main className="pt-16">
+            <BookDetailPage bookId={route.bookId} />
+          </main>
+        )}
+
+        {route.name === 'authors' && (
+          <main className="pt-16">
+            <AuthorsDirectoryPage />
+          </main>
+        )}
+
+        {route.name === 'author-detail' && (
+          <main className="pt-16">
+            <AuthorProfilePage slug={route.slug} />
+          </main>
+        )}
+
+        {route.name === 'manage' && (
+          <main className="pt-16">
+            <ManagePublicationPage />
+          </main>
+        )}
+
+        {route.name === 'about' && (
+          <main className="pt-16">
+            <AboutPage />
+          </main>
+        )}
+
         <Footer onOpenContact={() => setContactOpen(true)} />
         <ContactModal
           open={contactOpen}
