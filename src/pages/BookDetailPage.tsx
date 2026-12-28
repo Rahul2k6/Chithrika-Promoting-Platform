@@ -1,16 +1,16 @@
-import { ArrowLeft, ArrowUpRight, BookOpen, Mail, Shield } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, BookOpen, Mail, ShieldCheck } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { ContactAuthorModal } from '../components/publish/ContactAuthorModal';
-import { formatBytes } from '../lib/chithrikaPackage';
 import { apiUrl, fetchPublicBook } from '../lib/publishApi';
 import { navigate } from '../lib/router';
 import type { PublicBookRecord } from '../types/publish';
 
 interface BookDetailPageProps {
   bookId: string;
+  token?: string;
 }
 
-export function BookDetailPage({ bookId }: BookDetailPageProps) {
+export function BookDetailPage({ bookId, token }: BookDetailPageProps) {
   const [book, setBook] = useState<PublicBookRecord | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -20,7 +20,7 @@ export function BookDetailPage({ bookId }: BookDetailPageProps) {
     let active = true;
     setLoading(true);
     setError('');
-    fetchPublicBook(bookId)
+    fetchPublicBook(bookId, token)
       .then((b) => {
         if (active) setBook(b);
       })
@@ -35,7 +35,13 @@ export function BookDetailPage({ bookId }: BookDetailPageProps) {
     return () => {
       active = false;
     };
-  }, [bookId]);
+  }, [bookId, token]);
+
+  const readerHref = book
+    ? token
+      ? `/read/${encodeURIComponent(book.id)}?token=${encodeURIComponent(token)}`
+      : `/read/${encodeURIComponent(book.id)}`
+    : '';
 
   return (
     <div className="min-h-screen bg-[#070605] pb-24 pt-28 text-[#F5F2EC]">
@@ -71,6 +77,7 @@ export function BookDetailPage({ bookId }: BookDetailPageProps) {
                   src={apiUrl(book.coverUrl)}
                   alt={`Cover of ${book.title}`}
                   referrerPolicy="no-referrer"
+                  draggable={false}
                   className="aspect-[3/4] w-full object-cover"
                 />
               </div>
@@ -78,11 +85,11 @@ export function BookDetailPage({ bookId }: BookDetailPageProps) {
               <div className="mt-5 flex flex-col gap-3">
                 <button
                   type="button"
-                  onClick={() => navigate(`/read/${encodeURIComponent(book.id)}`)}
+                  onClick={() => navigate(readerHref)}
                   className="inline-flex h-12 w-full items-center justify-center gap-2 bg-[#C9AC77] px-6 text-[13px] font-semibold tracking-[0.05em] text-[#070605] transition-colors hover:bg-[#E5CFA0]"
                 >
                   <BookOpen className="h-4 w-4 stroke-[2]" aria-hidden="true" />
-                  Open Flipbook Reader
+                  Read Flipbook
                 </button>
                 <button
                   type="button"
@@ -109,6 +116,12 @@ export function BookDetailPage({ bookId }: BookDetailPageProps) {
                 {book.title}
               </h1>
 
+              {book.subtitle && (
+                <p className="mt-2 font-serif text-xl italic text-[#C8C1B4]">
+                  {book.subtitle}
+                </p>
+              )}
+
               <button
                 type="button"
                 onClick={() => navigate(`/authors/${encodeURIComponent(book.author.slug)}`)}
@@ -123,50 +136,43 @@ export function BookDetailPage({ bookId }: BookDetailPageProps) {
               </p>
 
               {book.tags.length > 0 && (
-                <div className="mt-6 flex flex-wrap gap-2">
-                  {book.tags.map((tag) => (
-                    <span
-                      key={tag}
-                      className="border border-[#2F2A23] bg-[#0F0E0B] px-3 py-1 font-mono text-[11px] text-[#B8B1A5]"
-                    >
-                      #{tag}
-                    </span>
-                  ))}
-                </div>
+                <p className="mt-5 font-mono text-[11.5px] text-[#9E978B]">
+                  {book.tags.map((t) => `#${t}`).join('  ·  ')}
+                </p>
               )}
 
-              {/* Real publication facts */}
+              {/* Live Readership & Book Facts */}
               <div className="mt-8 grid grid-cols-2 gap-px border border-[#25211C] bg-[#25211C] sm:grid-cols-4">
+                <div className="bg-[#0C0B09] p-4">
+                  <p className="font-mono text-[10px] tracking-[0.12em] text-[#9E978B] uppercase">
+                    Unique Viewers
+                  </p>
+                  <p className="mt-1 font-serif text-2xl tabular text-[#FAF8F4]">
+                    {book.analytics?.uniqueViewers ?? book.readCount}
+                  </p>
+                </div>
+                <div className="bg-[#0C0B09] p-4">
+                  <p className="font-mono text-[10px] tracking-[0.12em] text-[#9E978B] uppercase">
+                    Total Opens
+                  </p>
+                  <p className="mt-1 font-serif text-2xl tabular text-[#FAF8F4]">
+                    {book.analytics?.totalViews ?? book.readCount}
+                  </p>
+                </div>
+                <div className="bg-[#0C0B09] p-4">
+                  <p className="font-mono text-[10px] tracking-[0.12em] text-[#9E978B] uppercase">
+                    Pages Seen
+                  </p>
+                  <p className="mt-1 font-serif text-2xl tabular text-[#FAF8F4]">
+                    {book.analytics?.totalPagesViewed ?? 0}
+                  </p>
+                </div>
                 <div className="bg-[#0C0B09] p-4">
                   <p className="font-mono text-[10px] tracking-[0.12em] text-[#9E978B] uppercase">
                     Pages
                   </p>
-                  <p className="mt-1 font-mono text-lg tabular text-[#FAF8F4]">
+                  <p className="mt-1 font-serif text-2xl tabular text-[#FAF8F4]">
                     {book.pageCount}
-                  </p>
-                </div>
-                <div className="bg-[#0C0B09] p-4">
-                  <p className="font-mono text-[10px] tracking-[0.12em] text-[#9E978B] uppercase">
-                    Chapters
-                  </p>
-                  <p className="mt-1 font-mono text-lg tabular text-[#FAF8F4]">
-                    {book.chapterCount}
-                  </p>
-                </div>
-                <div className="bg-[#0C0B09] p-4">
-                  <p className="font-mono text-[10px] tracking-[0.12em] text-[#9E978B] uppercase">
-                    Package Size
-                  </p>
-                  <p className="mt-1 font-mono text-lg tabular text-[#FAF8F4]">
-                    {formatBytes(book.encryptedSizeBytes)}
-                  </p>
-                </div>
-                <div className="bg-[#0C0B09] p-4">
-                  <p className="font-mono text-[10px] tracking-[0.12em] text-[#9E978B] uppercase">
-                    Reader Opens
-                  </p>
-                  <p className="mt-1 font-mono text-lg tabular text-[#FAF8F4]">
-                    {book.readCount}
                   </p>
                 </div>
               </div>
@@ -196,12 +202,12 @@ export function BookDetailPage({ bookId }: BookDetailPageProps) {
                 </div>
               </div>
 
-              {/* Metadata & integrity transparency */}
+              {/* Clean footer metadata */}
               <div className="mt-6 flex flex-wrap items-center justify-between gap-4 border-t border-[#25211C] pt-5 font-mono text-[11px] text-[#8E877B]">
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
                   <span className="inline-flex items-center gap-1.5 text-[#C9AC77]">
-                    <Shield className="h-3.5 w-3.5" aria-hidden="true" />
-                    SHA-256: {book.ciphertextSha256.slice(0, 14)}...
+                    <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                    Protected Edition
                   </span>
                   <span>
                     Published {new Date(book.publishedAt).toLocaleDateString()}
@@ -215,11 +221,11 @@ export function BookDetailPage({ bookId }: BookDetailPageProps) {
                   onClick={() => navigate('/manage')}
                   className="text-[#C8C1B4] transition-colors hover:text-[#E5CFA0]"
                 >
-                  Manage this edition
+                  Open Novel Desk
                 </button>
               </div>
               <p className="mt-3 text-[12px] text-[#7D766A]">
-                Decryption occurs inside your browser using the author-shared key fragment. Browser-based reading cannot prevent screenshots or copying.
+                Copy, drag, right-click, and printing are restricted inside the reader to help protect the author&apos;s work. Viewer counts are anonymized by IP hash.
               </p>
             </div>
           </div>

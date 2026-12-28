@@ -1,7 +1,6 @@
--- Chithrika Publish — Phase 1 D1 Schema Migration (database: chithrika-db, binding: DB)
--- Stores metadata, author records, publication status, and salted credential hashes ONLY.
--- Never stores plaintext book content, decryption keys, or raw management/recovery tokens.
--- Includes extensible moderation/feature columns for Phase 2 without destructive migrations.
+-- Chithrika Publish — D1 Schema Migration (database: chithrika-db, binding: DB)
+-- Supports direct smooth reading (no decrypt keys required), private shareable links,
+-- author accounts for Novel Desk management, and privacy-preserving IP-hashed analytics.
 
 CREATE TABLE IF NOT EXISTS books (
   id TEXT PRIMARY KEY,
@@ -76,8 +75,75 @@ CREATE TABLE IF NOT EXISTS platform_stats (
 INSERT OR IGNORE INTO platform_stats (id, total_uploads, total_read_requests, failed_uploads, updated_at)
 VALUES (1, 0, 0, 0, '1970-01-01T00:00:00.000Z');
 
--- Reserved for Phase 2 (separate admin portal authentication & moderation):
--- Admin endpoints are NOT active during Phase 1.
+-- Author accounts for Novel Desk (cross-device management without localStorage or token pasting)
+CREATE TABLE IF NOT EXISTS author_accounts (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  display_name TEXT NOT NULL,
+  bio TEXT,
+  password_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS author_sessions (
+  token_hash TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  FOREIGN KEY (account_id) REFERENCES author_accounts(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_author_sessions_expires_at
+  ON author_sessions (expires_at);
+
+-- Non-destructive metadata extension for books (direct content format, private share link, theme, future pricing)
+CREATE TABLE IF NOT EXISTS book_extra (
+  book_id TEXT PRIMARY KEY,
+  owner_id TEXT,
+  is_private INTEGER NOT NULL DEFAULT 0,
+  share_token TEXT UNIQUE,
+  content_format TEXT NOT NULL DEFAULT 'plain-json',
+  paper_theme TEXT NOT NULL DEFAULT 'ivory',
+  subtitle TEXT NOT NULL DEFAULT '',
+  end_note TEXT NOT NULL DEFAULT 'THE END',
+  pricing_mode TEXT NOT NULL DEFAULT 'free' CHECK (pricing_mode IN ('free', 'paid')),
+  price_cents INTEGER NOT NULL DEFAULT 0 CHECK (price_cents >= 0),
+  currency TEXT NOT NULL DEFAULT 'INR',
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_book_extra_owner
+  ON book_extra (owner_id);
+
+CREATE INDEX IF NOT EXISTS idx_book_extra_share_token
+  ON book_extra (share_token)
+  WHERE share_token IS NOT NULL;
+
+-- Privacy-safe analytics: raw IP addresses are NEVER stored; only salted SHA-256 hashes per book
+CREATE TABLE IF NOT EXISTS book_viewers (
+  book_id TEXT NOT NULL,
+  ip_hash TEXT NOT NULL,
+  view_count INTEGER NOT NULL DEFAULT 1,
+  first_viewed_at TEXT NOT NULL,
+  last_viewed_at TEXT NOT NULL,
+  PRIMARY KEY (book_id, ip_hash)
+);
+
+CREATE INDEX IF NOT EXISTS idx_book_viewers_book
+  ON book_viewers (book_id);
+
+CREATE TABLE IF NOT EXISTS book_page_views (
+  book_id TEXT NOT NULL,
+  ip_hash TEXT NOT NULL,
+  page_index INTEGER NOT NULL,
+  view_count INTEGER NOT NULL DEFAULT 1,
+  last_viewed_at TEXT NOT NULL,
+  PRIMARY KEY (book_id, ip_hash, page_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_book_page_views_book
+  ON book_page_views (book_id);
+
 CREATE TABLE IF NOT EXISTS admin_sessions (
   token_hash TEXT PRIMARY KEY,
   expires_at INTEGER NOT NULL

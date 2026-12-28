@@ -25,10 +25,13 @@ export function BookCoverCard({ book }: BookCoverCardProps) {
           className="h-full w-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.04]"
         />
         <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#070605]/70 via-transparent to-transparent" />
-        <div className="pointer-events-none absolute bottom-3 left-3 right-3 flex items-center justify-between font-mono text-[10.5px] text-[#E5CFA0]">
+        <div className="pointer-events-none absolute bottom-3 left-3 right-3 flex items-center justify-between font-mono text-[10.5px] tabular text-[#E5CFA0]">
           <span>{book.pageCount} pages</span>
           <span>
-            {book.readCount > 0 ? `${book.readCount} reads · ` : ''}Ed. {book.edition}
+            {(book.analytics?.uniqueViewers ?? book.readCount) > 0
+              ? `${book.analytics?.uniqueViewers ?? book.readCount} viewers · `
+              : ''}
+            Ed. {book.edition}
           </span>
         </div>
       </button>

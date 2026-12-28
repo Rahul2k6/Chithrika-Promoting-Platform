@@ -1,9 +1,13 @@
 import type {
+  AuthorAccountProfile,
+  BookAnalytics,
   BookStatus,
   BookVisibility,
+  ChithrikaBookPayloadV1,
   ChithrikaPackageEnvelopeV1,
   DiscoverResponse,
   ManagedBookView,
+  OwnerBookRecord,
   PublicAuthorSummary,
   PublicBookRecord,
   PublishResult,
@@ -77,13 +81,18 @@ export interface PublishConfig {
 
 export interface PublishBookPayload {
   title: string;
+  subtitle?: string;
   description: string;
+  endNote?: string;
   category: string;
   language: string;
   tags: string[];
-  visibility: BookVisibility;
+  visibility: BookVisibility | 'private';
+  status?: BookStatus;
+  paperTheme?: string;
   coverDataUrl: string;
-  encryptedPackage: ChithrikaPackageEnvelopeV1;
+  content?: ChithrikaBookPayloadV1 | { chapters: Array<Record<string, unknown>>; settings?: Record<string, unknown> };
+  encryptedPackage?: ChithrikaPackageEnvelopeV1;
   author: {
     displayName: string;
     bio?: string;
@@ -148,15 +157,93 @@ export async function fetchPublicBooks(filters?: {
   };
 }
 
-export async function fetchPublicBook(bookId: string): Promise<PublicBookRecord> {
+export async function fetchPublicBook(
+  bookId: string,
+  token?: string
+): Promise<PublicBookRecord> {
+  const qs = token ? `?token=${encodeURIComponent(token)}` : '';
   const res = await safeFetch(
-    apiUrl(`/api/publish/books/${encodeURIComponent(bookId)}`)
+    apiUrl(`/api/publish/books/${encodeURIComponent(bookId)}${qs}`)
   );
   const data = await handleJson<{ book?: PublicBookRecord }>(res);
   if (!data.book || typeof data.book !== 'object') {
     throw new Error('The publishing API returned an invalid book response.');
   }
   return data.book;
+}
+
+export interface BookReadResponse {
+  book: PublicBookRecord;
+  content: ChithrikaBookPayloadV1 | null;
+  envelope: ChithrikaPackageEnvelopeV1 | null;
+  analytics: BookAnalytics;
+}
+
+export async function fetchBookContent(
+  bookId: string,
+  token?: string,
+  authToken?: string
+): Promise<BookReadResponse> {
+  const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+  const headers: Record<string, string> = {};
+  if (authToken) headers.Authorization = `Bearer ${authToken}`;
+  const res = await safeFetch(
+    apiUrl(`/api/publish/books/${encodeURIComponent(bookId)}/content${qs}`),
+    { cache: 'no-store', headers }
+  );
+  return handleJson<BookReadResponse>(res);
+}
+
+export async function fetchPrivateBookByToken(
+  shareToken: string
+): Promise<BookReadResponse> {
+  const res = await safeFetch(
+    apiUrl(`/api/publish/private/${encodeURIComponent(shareToken)}`),
+    { cache: 'no-store' }
+  );
+  return handleJson<BookReadResponse>(res);
+}
+
+export async function fetchBookAnalytics(
+  bookId: string,
+  token?: string,
+  authToken?: string
+): Promise<BookAnalytics> {
+  const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+  const headers: Record<string, string> = {};
+  if (authToken) headers.Authorization = `Bearer ${authToken}`;
+  const res = await safeFetch(
+    apiUrl(`/api/publish/books/${encodeURIComponent(bookId)}/analytics${qs}`),
+    { cache: 'no-store', headers }
+  );
+  const data = await handleJson<{ analytics: BookAnalytics }>(res);
+  return data.analytics;
+}
+
+export async function trackBookEvent(
+  bookId: string,
+  event: 'view' | 'page',
+  options?: { pageIndex?: number; token?: string }
+): Promise<BookAnalytics | null> {
+  try {
+    const res = await fetch(
+      apiUrl(`/api/publish/books/${encodeURIComponent(bookId)}/track`),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          event,
+          pageIndex: options?.pageIndex,
+          token: options?.token,
+        }),
+      }
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as { analytics?: BookAnalytics };
+    return data.analytics || null;
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchEncryptedPackage(bookId: string): Promise<{
@@ -196,14 +283,106 @@ export async function fetchAuthorBySlug(slug: string): Promise<PublicAuthorSumma
 }
 
 export async function publishEncryptedBook(
-  payload: PublishBookPayload
+  payload: PublishBookPayload,
+  authToken?: string
 ): Promise<PublishResult> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (authToken) headers.Authorization = `Bearer ${authToken}`;
   const res = await fetch(apiUrl('/api/publish/books'), {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  return handleJson<PublishResult>(res);
+}
+
+export async function authorRegister(payload: {
+  email: string;
+  password: string;
+  displayName: string;
+  bio?: string;
+}): Promise<{ token: string; account: AuthorAccountProfile }> {
+  const res = await safeFetch(apiUrl('/api/publish/auth/register'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  return handleJson<PublishResult>(res);
+  return handleJson<{ token: string; account: AuthorAccountProfile }>(res);
+}
+
+export async function authorLogin(payload: {
+  email: string;
+  password: string;
+}): Promise<{ token: string; account: AuthorAccountProfile }> {
+  const res = await safeFetch(apiUrl('/api/publish/auth/login'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return handleJson<{ token: string; account: AuthorAccountProfile }>(res);
+}
+
+export async function authorLogout(token: string): Promise<void> {
+  await fetch(apiUrl('/api/publish/auth/logout'), {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  }).catch(() => {});
+}
+
+export async function fetchMyBooks(token: string): Promise<OwnerBookRecord[]> {
+  const res = await safeFetch(apiUrl('/api/publish/my-books'), {
+    headers: { Authorization: `Bearer ${token}` },
+    cache: 'no-store',
+  });
+  const data = await handleJson<{ books: OwnerBookRecord[] }>(res);
+  return Array.isArray(data.books) ? data.books : [];
+}
+
+export async function updateMyBook(
+  token: string,
+  bookId: string,
+  patch: {
+    title?: string;
+    subtitle?: string;
+    description?: string;
+    endNote?: string;
+    category?: string;
+    language?: string;
+    paperTheme?: string;
+    visibility?: 'public' | 'private' | 'unlisted';
+    isPrivate?: boolean;
+    status?: BookStatus;
+    regenerateShareToken?: boolean;
+    coverDataUrl?: string;
+  }
+): Promise<OwnerBookRecord> {
+  const res = await safeFetch(
+    apiUrl(`/api/publish/my-books/${encodeURIComponent(bookId)}`),
+    {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(patch),
+    }
+  );
+  const data = await handleJson<{ book: OwnerBookRecord }>(res);
+  return data.book;
+}
+
+export async function deleteMyBook(
+  token: string,
+  bookId: string
+): Promise<{ deleted: true; bookId: string }> {
+  const res = await safeFetch(
+    apiUrl(`/api/publish/my-books/${encodeURIComponent(bookId)}`),
+    {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    }
+  );
+  return handleJson<{ deleted: true; bookId: string }>(res);
 }
 
 export async function verifyManagementToken(

@@ -47,11 +47,15 @@ export default function App() {
   const { route, hash } = useAppRoute();
 
   // Dedicated full-viewport reading experience without overlays or global chrome
-  if (route.name === 'read') {
+  if (route.name === 'read' || route.name === 'read-private') {
     return (
       <MotionConfig reducedMotion="user">
         <div className="min-h-screen bg-[#070605] text-[#F5F2EC]">
-          <FlipbookReaderPage bookId={route.bookId} hash={hash} />
+          <FlipbookReaderPage
+            bookId={route.name === 'read' ? route.bookId : undefined}
+            privateToken={route.token}
+            hash={hash}
+          />
         </div>
       </MotionConfig>
     );
@@ -95,7 +99,7 @@ export default function App() {
 
         {route.name === 'book-detail' && (
           <main className="pt-16">
-            <BookDetailPage bookId={route.bookId} />
+            <BookDetailPage bookId={route.bookId} token={route.token} />
           </main>
         )}
 

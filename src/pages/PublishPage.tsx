@@ -13,7 +13,6 @@ import {
 import { useEffect, useState, type FormEvent } from 'react';
 import { FilmReveal } from '../components/MotionPrimitives';
 import {
-  encryptFlipbookPayload,
   formatBytes,
   optimizeImageToDataUrl,
 } from '../lib/chithrikaPackage';
@@ -233,8 +232,14 @@ export function PublishPage() {
 
     setSubmitting(true);
     try {
-      let envelope: ChithrikaPackageEnvelopeV1;
-      let decryptionKey = '';
+      const tags = tagsText
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean)
+        .slice(0, 8);
+
+      let publish: PublishResult;
+      const decryptionKey = mode === 'package' ? importedKey.trim() : '';
 
       if (mode === 'compose') {
         const cleanPages: FlipbookPage[] = pages
@@ -282,55 +287,67 @@ export function PublishPage() {
           createdAt: new Date().toISOString(),
         };
 
-        setStage('Encrypting flipbook with AES-256-GCM in your browser...');
-        const encrypted = await encryptFlipbookPayload(payload, settings);
-        envelope = encrypted.envelope;
-        decryptionKey = encrypted.decryptionKeyBase64Url;
+        setStage('Publishing your flipbook...');
+        publish = await publishEncryptedBook({
+          title: title.trim(),
+          description: description.trim(),
+          category,
+          language,
+          tags,
+          visibility: visibility === 'unlisted' ? 'private' : 'public',
+          paperTheme: paperTone,
+          coverDataUrl,
+          content: payload,
+          author: {
+            displayName: authorName.trim(),
+            bio: bio.trim() || undefined,
+            email: email.trim() || undefined,
+            phone: phone.trim() || undefined,
+            whatsapp: whatsapp.trim() || undefined,
+            preferredMethod: makeContactPublic ? preferredMethod : 'none',
+            makeContactPublic,
+            socialLinks: {
+              website: website.trim() || undefined,
+              instagram: instagram.trim() || undefined,
+              linkedin: linkedin.trim() || undefined,
+            },
+          },
+        });
       } else {
         if (!importedEnvelope) {
           throw new Error('Please upload an encrypted .cpbk v1 package file first.');
         }
-        envelope = importedEnvelope;
-        decryptionKey = importedKey.trim();
-      }
-
-      if (config && envelope.byteLength > config.maxPackageBytes) {
-        throw new Error(
-          `Encrypted package exceeds the ${formatBytes(config.maxPackageBytes)} upload limit.`
-        );
-      }
-
-      setStage('Uploading encrypted package to private storage...');
-      const tags = tagsText
-        .split(',')
-        .map((t) => t.trim())
-        .filter(Boolean)
-        .slice(0, 8);
-
-      const publish = await publishEncryptedBook({
-        title: title.trim(),
-        description: description.trim(),
-        category,
-        language,
-        tags,
-        visibility,
-        coverDataUrl,
-        encryptedPackage: envelope,
-        author: {
-          displayName: authorName.trim(),
-          bio: bio.trim() || undefined,
-          email: email.trim() || undefined,
-          phone: phone.trim() || undefined,
-          whatsapp: whatsapp.trim() || undefined,
-          preferredMethod: makeContactPublic ? preferredMethod : 'none',
-          makeContactPublic,
-          socialLinks: {
-            website: website.trim() || undefined,
-            instagram: instagram.trim() || undefined,
-            linkedin: linkedin.trim() || undefined,
+        if (config && importedEnvelope.byteLength > config.maxPackageBytes) {
+          throw new Error(
+            `Package exceeds the ${formatBytes(config.maxPackageBytes)} upload limit.`
+          );
+        }
+        setStage('Uploading package...');
+        publish = await publishEncryptedBook({
+          title: title.trim(),
+          description: description.trim(),
+          category,
+          language,
+          tags,
+          visibility,
+          coverDataUrl,
+          encryptedPackage: importedEnvelope,
+          author: {
+            displayName: authorName.trim(),
+            bio: bio.trim() || undefined,
+            email: email.trim() || undefined,
+            phone: phone.trim() || undefined,
+            whatsapp: whatsapp.trim() || undefined,
+            preferredMethod: makeContactPublic ? preferredMethod : 'none',
+            makeContactPublic,
+            socialLinks: {
+              website: website.trim() || undefined,
+              instagram: instagram.trim() || undefined,
+              linkedin: linkedin.trim() || undefined,
+            },
           },
-        },
-      });
+        });
+      }
 
       const origin = typeof window !== 'undefined' ? window.location.origin : '';
       const fullShareUrl = decryptionKey
@@ -353,20 +370,22 @@ export function PublishPage() {
         <div className="mx-auto max-w-[780px] px-5 sm:px-6">
           <div className="border border-[#C9AC77]/55 bg-[#0F0E0B] p-7 sm:p-10">
             <p className="font-mono text-[11px] tracking-[0.2em] text-[#C9AC77] uppercase">
-              Published · Encrypted
+              {result.publish.isPrivate ? 'Published · Private Link' : 'Published · Public'}
             </p>
             <h1 className="mt-3 font-serif text-[clamp(2.2rem,4.5vw,3.4rem)] font-medium leading-[1.06] text-[#FAF8F4]">
               Your flipbook is live.
             </h1>
             <p className="mt-3 text-[14.5px] leading-relaxed text-[#C8C1B4]">
-              {result.publish.warning}
+              {result.publish.isPrivate
+                ? 'Anyone with this private link can read directly inside the protected Chithrika reader without needing any key.'
+                : 'Readers can open and read your book smoothly right away. Copy, drag, right-click, and printing are restricted inside the reader.'}
             </p>
 
             {/* Share URL */}
             <div className="mt-8 space-y-5 border-t border-[#25211C] pt-7">
               <div>
                 <p className="font-mono text-[11px] tracking-[0.14em] text-[#E5CFA0] uppercase">
-                  Public Reading Link {result.key ? '(includes decryption key fragment)' : ''}
+                  {result.publish.isPrivate ? 'Private Reading Link' : 'Direct Reading Link'}
                 </p>
                 <div className="mt-2 flex flex-col gap-2 sm:flex-row">
                   <input
@@ -389,60 +408,12 @@ export function PublishPage() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div className="border border-amber-500/35 bg-[#15110B] p-4">
-                  <p className="font-mono text-[10.5px] tracking-[0.12em] text-[#E5CFA0] uppercase">
-                    Private Management Token
-                  </p>
-                  <p className="mt-2 break-all font-mono text-[11.5px] text-[#FAF8F4]">
-                    {result.publish.managementToken}
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleCopy('token', result.publish.managementToken)
-                    }
-                    className="mt-3 inline-flex items-center gap-1.5 font-mono text-[11px] text-[#C9AC77] hover:text-[#FAF8F4]"
-                  >
-                    {copiedKey === 'token' ? (
-                      <Check className="h-3.5 w-3.5" />
-                    ) : (
-                      <Copy className="h-3.5 w-3.5" />
-                    )}
-                    {copiedKey === 'token' ? 'Copied token' : 'Copy token'}
-                  </button>
-                </div>
-
-                <div className="border border-[#2F2A23] bg-[#0B0A08] p-4">
-                  <p className="font-mono text-[10.5px] tracking-[0.12em] text-[#C8C1B4] uppercase">
-                    Recovery Code
-                  </p>
-                  <p className="mt-2 break-all font-mono text-[11.5px] text-[#FAF8F4]">
-                    {result.publish.recoveryCode}
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleCopy('recovery', result.publish.recoveryCode)
-                    }
-                    className="mt-3 inline-flex items-center gap-1.5 font-mono text-[11px] text-[#C9AC77] hover:text-[#FAF8F4]"
-                  >
-                    {copiedKey === 'recovery' ? (
-                      <Check className="h-3.5 w-3.5" />
-                    ) : (
-                      <Copy className="h-3.5 w-3.5" />
-                    )}
-                    {copiedKey === 'recovery' ? 'Copied code' : 'Copy code'}
-                  </button>
-                </div>
-              </div>
-
               <div className="flex flex-wrap items-center gap-4 pt-2 font-mono text-[11px] text-[#9E978B]">
                 <span>Book ID: {result.publish.bookId}</span>
                 <span>·</span>
-                <span>Encrypted size: {formatBytes(result.publish.encryptedSizeBytes)}</span>
+                <span>Size: {formatBytes(result.publish.encryptedSizeBytes)}</span>
                 <span>·</span>
-                <span>Visibility: {result.publish.visibility}</span>
+                <span>{result.publish.isPrivate ? 'Private' : 'Public'}</span>
               </div>
 
               <div className="flex flex-wrap items-center gap-3 border-t border-[#25211C] pt-6">
@@ -458,20 +429,22 @@ export function PublishPage() {
                   Open in Reader
                   <ArrowRight className="h-4 w-4" />
                 </button>
-                <button
-                  type="button"
-                  onClick={handleDownloadReceipt}
-                  className="inline-flex h-12 items-center gap-2 border border-[#2F2A23] px-6 text-[12.5px] font-medium text-[#FAF8F4] hover:border-[#C9AC77]"
-                >
-                  <Download className="h-4 w-4" />
-                  Save Credentials (.txt)
-                </button>
+                {result.publish.managementToken && (
+                  <button
+                    type="button"
+                    onClick={handleDownloadReceipt}
+                    className="inline-flex h-12 items-center gap-2 border border-[#2F2A23] px-6 text-[12.5px] font-medium text-[#FAF8F4] hover:border-[#C9AC77]"
+                  >
+                    <Download className="h-4 w-4" />
+                    Save Receipt
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => navigate('/manage')}
                   className="inline-flex h-12 items-center px-5 text-[12.5px] font-medium text-[#C8C1B4] hover:text-[#FAF8F4]"
                 >
-                  Manage Book
+                  Open Novel Desk
                 </button>
               </div>
             </div>
@@ -492,7 +465,7 @@ export function PublishPage() {
             Publish a digital flipbook.
           </h1>
           <p className="mt-4 max-w-2xl text-[15.5px] leading-relaxed text-[#B8B1A5]">
-            No login required. Content is encrypted with AES-256-GCM inside your browser before upload, and you receive a private hashed management token to edit, unpublish, or delete anytime.
+            Share your book publicly or as a private link—readers open and read right away without any keys, while copy, drag, right-click, and printing remain restricted.
           </p>
         </FilmReveal>
 

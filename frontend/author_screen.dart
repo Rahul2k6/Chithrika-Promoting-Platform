@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -6,6 +7,7 @@ import 'package:audioplayers/audioplayers.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
@@ -13,13 +15,18 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../widgets/magazine_flip_book.dart';
 
-// Required packages in pubspec.yaml (in addition to existing ones):
-//   supabase_flutter: (already integrated in your app)
-//   audioplayers: ^6.1.0 (for natural built-in page-shift sounds)
+// Packages used in pubspec.yaml:
+//   supabase_flutter  (already integrated via your SignInScreen)
+//   http              (Cloudflare Worker storage & analytics API)
+//   file_picker       (uses await file.readAsBytes() — compatible with v12+)
+//   pdf, printing     (themed PDF export & share)
+//   audioplayers      (natural built-in page-shift sounds)
 //
-// Run frontend/supabase_schema.sql once in your Supabase SQL Editor to create
-// the `author_books` table, RLS policies, `get_shared_book` RPC, and the
-// `chithrika-books` Storage bucket.
+// Split architecture:
+//   * Supabase (public.novel_desk_books with owner-only RLS) manages the author's
+//     Novel Desk library, drafts, publish metadata, and visibility settings.
+//   * Cloudflare Worker (R2 bucket BOOKS + D1 chithrika-db) stores published
+//     book files, covers, public/private delivery, and IP-hashed analytics.
 
 const _authorBlack = Color(0xFF0F0F11);
 const _authorSurface = Color(0xFF19191C);
@@ -27,10 +34,10 @@ const _authorBorder = Color(0xFF34343B);
 const _authorGold = Color(0xFFD5AF76);
 const _authorMuted = Color(0xFF9E9B95);
 
-const _booksTable = 'author_books';
-const _booksBucket = 'chithrika-books';
 const _maxImageBytes = 5 * 1024 * 1024;
 const _publicBaseUrl = 'https://chithrika.netlify.app';
+const _workerApiBaseUrl = 'https://chithrika-api.vidhviit-api-2027.workers.dev';
+const _novelDeskTable = 'novel_desk_books';
 
 const _bookCategories = <String>[
   'Screenplay',
@@ -206,6 +213,44 @@ class _PaperPalette {
   final PdfColor pdfAccent;
 }
 
+class _BookAnalytics {
+  const _BookAnalytics({
+    this.uniqueViewers = 0,
+    this.totalViews = 0,
+    this.totalPagesViewed = 0,
+    this.uniquePagesSeen = 0,
+    this.avgPagesPerViewer = 0,
+    this.lastViewedAt,
+  });
+
+  final int uniqueViewers;
+  final int totalViews;
+  final int totalPagesViewed;
+  final int uniquePagesSeen;
+  final double avgPagesPerViewer;
+  final String? lastViewedAt;
+
+  factory _BookAnalytics.fromJson(Map<String, dynamic> json) {
+    return _BookAnalytics(
+      uniqueViewers: (json['uniqueViewers'] is num)
+          ? (json['uniqueViewers'] as num).toInt()
+          : 0,
+      totalViews:
+          (json['totalViews'] is num) ? (json['totalViews'] as num).toInt() : 0,
+      totalPagesViewed: (json['totalPagesViewed'] is num)
+          ? (json['totalPagesViewed'] as num).toInt()
+          : 0,
+      uniquePagesSeen: (json['uniquePagesSeen'] is num)
+          ? (json['uniquePagesSeen'] as num).toInt()
+          : 0,
+      avgPagesPerViewer: (json['avgPagesPerViewer'] is num)
+          ? (json['avgPagesPerViewer'] as num).toDouble()
+          : 0,
+      lastViewedAt: json['lastViewedAt']?.toString(),
+    );
+  }
+}
+
 /// Synthesizes three gentle, subtly different paper-shift WAV sounds in memory
 /// so natural page-turn audio works out of the box without bundling MP3 assets.
 class _PageTurnSoundEngine {
@@ -259,18 +304,15 @@ class _PageTurnSoundEngine {
 
     for (var i = 0; i < sampleCount; i++) {
       final t = i / (sampleCount - 1);
-      // Soft breathy envelope peaking gently like a lifted sheet of paper.
       final attack = math.pow(t, 0.75).toDouble();
       final release = math.pow(1.0 - t, 1.85).toDouble();
       final env = math.sin(math.pi * t) * attack * release;
 
-      // White noise shaped into a soft warm band-pass rustle.
       final white = rng.nextDouble() * 2.0 - 1.0;
       lp += (white - lp) * (0.18 + brightFactor * 0.22);
       final band = lp - prevLp * 0.72;
       prevLp = lp;
 
-      // Subtle second flutter near the end of the turn.
       final flutter = 1.0 + 0.18 * math.sin(t * math.pi * 3.0);
       final sample = band * env * flutter;
       raw[i] = sample;
@@ -297,13 +339,13 @@ class _PageTurnSoundEngine {
     byteData.setUint32(4, 36 + dataSize, Endian.little);
     writeAscii(8, 'WAVE');
     writeAscii(12, 'fmt ');
-    byteData.setUint32(16, 16, Endian.little); // PCM chunk size
-    byteData.setUint16(20, 1, Endian.little); // PCM format
-    byteData.setUint16(22, 1, Endian.little); // Mono
+    byteData.setUint32(16, 16, Endian.little);
+    byteData.setUint16(20, 1, Endian.little);
+    byteData.setUint16(22, 1, Endian.little);
     byteData.setUint32(24, sampleRate, Endian.little);
-    byteData.setUint32(28, sampleRate * 2, Endian.little); // Byte rate
-    byteData.setUint16(32, 2, Endian.little); // Block align
-    byteData.setUint16(34, 16, Endian.little); // Bits per sample
+    byteData.setUint32(28, sampleRate * 2, Endian.little);
+    byteData.setUint16(32, 2, Endian.little);
+    byteData.setUint16(34, 16, Endian.little);
     writeAscii(36, 'data');
     byteData.setUint32(40, dataSize, Endian.little);
 
@@ -316,20 +358,28 @@ class _PageTurnSoundEngine {
 }
 
 class AuthorScreen extends StatefulWidget {
-  const AuthorScreen({super.key, this.onPlayPageRustle});
+  const AuthorScreen({
+    super.key,
+    this.onPlayPageRustle,
+    this.client,
+  });
 
   /// Optional audio hook triggered when a page turn completes.
   /// If omitted, a natural built-in paper-shift sound plays automatically.
   final VoidCallback? onPlayPageRustle;
+
+  /// Optional Supabase client from your existing app sign-in flow.
+  /// If omitted, defaults automatically to `Supabase.instance.client`.
+  final SupabaseClient? client;
 
   @override
   State<AuthorScreen> createState() => _AuthorScreenState();
 }
 
 class _AuthorScreenState extends State<AuthorScreen> {
-  final SupabaseClient _supabase = Supabase.instance.client;
   final _PageTurnSoundEngine _soundEngine = _PageTurnSoundEngine();
-  final math.Random _tokenRng = math.Random.secure();
+  final Map<String, _BookAnalytics> _analyticsByBookId =
+      <String, _BookAnalytics>{};
 
   List<Map<String, dynamic>> _books = <Map<String, dynamic>>[];
   Map<String, dynamic>? _book;
@@ -341,9 +391,8 @@ class _AuthorScreenState extends State<AuthorScreen> {
   final TextEditingController _chapterTitleController = TextEditingController();
   final TextEditingController _bodyController = TextEditingController();
 
-  final Map<String, Uint8List> _imageBytesCache = <String, Uint8List>{};
-
   Timer? _saveTimer;
+  Uint8List? _cachedFallbackCoverPng;
 
   _LibraryFilter _filter = _LibraryFilter.all;
   int _chapterIndex = 0;
@@ -351,20 +400,38 @@ class _AuthorScreenState extends State<AuthorScreen> {
 
   bool _loading = true;
   bool _saving = false;
-  bool _saveError = false;
-  bool _uploadingAsset = false;
+  bool _syncError = false;
   bool _flipPreview = false;
   bool _landscapePreview = false;
   bool _soundEnabled = true;
   bool _bold = false;
   bool _italic = false;
-  String? _loadError;
 
   _PaperTheme _paperTheme = _PaperTheme.ivory;
 
   bool get _desktop => MediaQuery.sizeOf(context).width >= 920;
 
-  User? get _user => _supabase.auth.currentUser;
+  SupabaseClient? get _supabase {
+    if (widget.client != null) return widget.client;
+    try {
+      return Supabase.instance.client;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  User? get _currentUser => _supabase?.auth.currentUser;
+
+  String get _defaultAuthorName {
+    final user = _currentUser;
+    if (user == null) return '';
+    final meta = user.userMetadata;
+    final fromMeta = (meta?['full_name'] ?? meta?['name'] ?? '').toString().trim();
+    if (fromMeta.isNotEmpty) return fromMeta;
+    final email = (user.email ?? '').trim();
+    if (email.contains('@')) return email.split('@').first;
+    return '';
+  }
 
   List<Map<String, dynamic>> get _chapters {
     final raw = _book?['chapters'];
@@ -435,19 +502,160 @@ class _AuthorScreenState extends State<AuthorScreen> {
     );
   }
 
-  String _generateRandomToken(int length) {
-    const chars =
-        'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
-    return List<String>.generate(
-      length,
-      (_) => chars[_tokenRng.nextInt(chars.length)],
-    ).join();
-  }
-
-  String _publicBookUrl(String bookId) => '$_publicBaseUrl/books/$bookId';
+  String _publicBookUrl(String cfBookId) => '$_publicBaseUrl/read/$cfBookId';
 
   String _privateShareUrl(String shareToken) =>
-      '$_publicBaseUrl/read/private?token=$shareToken';
+      '$_publicBaseUrl/read/private?token=${Uri.encodeQueryComponent(shareToken)}';
+
+  String _bookShareLink(Map<String, dynamic> book) {
+    final readUrl = (book['readUrl'] ?? '').toString().trim();
+    if (readUrl.isNotEmpty) return readUrl;
+    final isPrivate = book['visibility'] == 'private';
+    final shareToken = (book['shareToken'] ?? '').toString().trim();
+    final cfBookId = (book['cfBookId'] ?? '').toString().trim();
+    if (isPrivate && shareToken.isNotEmpty) return _privateShareUrl(shareToken);
+    if (!isPrivate && cfBookId.isNotEmpty) return _publicBookUrl(cfBookId);
+    return '';
+  }
+
+  String _detectImageMime(Uint8List bytes) {
+    if (bytes.length >= 8 &&
+        bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47) {
+      return 'image/png';
+    }
+    if (bytes.length >= 12 &&
+        bytes[0] == 0x52 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x46 &&
+        bytes[8] == 0x57 &&
+        bytes[9] == 0x45 &&
+        bytes[10] == 0x42 &&
+        bytes[11] == 0x50) {
+      return 'image/webp';
+    }
+    return 'image/jpeg';
+  }
+
+  String _bytesToDataUrl(Uint8List bytes) {
+    final mime = _detectImageMime(bytes);
+    return 'data:$mime;base64,${base64Encode(bytes)}';
+  }
+
+  /// Generates a clean dark-and-gold minimal PNG cover in pure Dart (works on
+  /// Android, iOS, desktop, and web) if the author publishes without custom art.
+  Uint8List _fallbackCoverPngBytes() {
+    if (_cachedFallbackCoverPng != null) return _cachedFallbackCoverPng!;
+    const width = 96;
+    const height = 128;
+
+    // Raw RGBA scanlines with filter byte 0 per row.
+    final raw = Uint8List(height * (1 + width * 4));
+    for (var y = 0; y < height; y++) {
+      final rowStart = y * (1 + width * 4);
+      raw[rowStart] = 0; // filter: None
+      for (var x = 0; x < width; x++) {
+        final onOuterBorder =
+            x >= 6 && x <= width - 7 && y >= 6 && y <= height - 7;
+        final isBorder = onOuterBorder &&
+            (x == 6 || x == width - 7 || y == 6 || y == height - 7);
+        final isInnerLine = y == height ~/ 2 && x >= 24 && x <= width - 25;
+        final p = rowStart + 1 + x * 4;
+        if (isBorder || isInnerLine) {
+          raw[p] = 0xD5;
+          raw[p + 1] = 0xAF;
+          raw[p + 2] = 0x76;
+          raw[p + 3] = 0xFF;
+        } else {
+          raw[p] = 0x17;
+          raw[p + 1] = 0x15;
+          raw[p + 2] = 0x13;
+          raw[p + 3] = 0xFF;
+        }
+      }
+    }
+
+    // Wrap raw scanlines in a valid zlib stream using uncompressed DEFLATE blocks.
+    final zlibOut = BytesBuilder();
+    zlibOut.add(const <int>[0x78, 0x01]);
+    var offset = 0;
+    while (offset < raw.length) {
+      final chunkLen = math.min(65535, raw.length - offset);
+      final isFinal = offset + chunkLen >= raw.length ? 1 : 0;
+      zlibOut.addByte(isFinal);
+      zlibOut.addByte(chunkLen & 0xFF);
+      zlibOut.addByte((chunkLen >> 8) & 0xFF);
+      final nlen = (~chunkLen) & 0xFFFF;
+      zlibOut.addByte(nlen & 0xFF);
+      zlibOut.addByte((nlen >> 8) & 0xFF);
+      zlibOut.add(Uint8List.sublistView(raw, offset, offset + chunkLen));
+      offset += chunkLen;
+    }
+
+    // Adler-32 checksum
+    var s1 = 1;
+    var s2 = 0;
+    for (final b in raw) {
+      s1 = (s1 + b) % 65521;
+      s2 = (s2 + s1) % 65521;
+    }
+    final adler = ((s2 << 16) | s1) & 0xFFFFFFFF;
+    final adlerBytes = ByteData(4)..setUint32(0, adler, Endian.big);
+    zlibOut.add(adlerBytes.buffer.asUint8List());
+
+    final idatData = zlibOut.toBytes();
+
+    Uint8List chunk(String type, Uint8List data) {
+      final out = ByteData(12 + data.length);
+      out.setUint32(0, data.length, Endian.big);
+      final typeBytes = ascii.encode(type);
+      for (var i = 0; i < 4; i++) {
+        out.setUint8(4 + i, typeBytes[i]);
+      }
+      for (var i = 0; i < data.length; i++) {
+        out.setUint8(8 + i, data[i]);
+      }
+      // CRC-32 over type + data
+      var crc = 0xFFFFFFFF;
+      for (var i = 4; i < 8 + data.length; i++) {
+        crc ^= out.getUint8(i);
+        for (var bit = 0; bit < 8; bit++) {
+          crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320 : crc >> 1;
+        }
+      }
+      out.setUint32(8 + data.length, crc ^ 0xFFFFFFFF, Endian.big);
+      return out.buffer.asUint8List();
+    }
+
+    final ihdr = ByteData(13)
+      ..setUint32(0, width, Endian.big)
+      ..setUint32(4, height, Endian.big)
+      ..setUint8(8, 8) // bit depth
+      ..setUint8(9, 6) // RGBA
+      ..setUint8(10, 0)
+      ..setUint8(11, 0)
+      ..setUint8(12, 0);
+
+    final png = BytesBuilder()
+      ..add(const <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+      ..add(chunk('IHDR', ihdr.buffer.asUint8List()))
+      ..add(chunk('IDAT', idatData))
+      ..add(chunk('IEND', Uint8List(0)));
+
+    _cachedFallbackCoverPng = png.toBytes();
+    return _cachedFallbackCoverPng!;
+  }
+
+  String _coverDataUrlForBook(Map<String, dynamic> book) {
+    final coverBytes = _decodeImage(book['coverImage']);
+    if (coverBytes != null && coverBytes.isNotEmpty) {
+      return _bytesToDataUrl(coverBytes);
+    }
+    return 'data:image/png;base64,${base64Encode(_fallbackCoverPngBytes())}';
+  }
 
   List<Map<String, dynamic>> _normaliseChapters(dynamic raw) {
     if (raw is! List) {
@@ -484,61 +692,131 @@ class _AuthorScreenState extends State<AuthorScreen> {
 
   Map<String, dynamic> _normaliseBook(Map<String, dynamic> raw) {
     final book = Map<String, dynamic>.from(raw);
+    book['id'] = (book['id'] ?? '').toString();
     book['title'] = (book['title'] ?? 'Untitled Novel').toString();
     book['subtitle'] = (book['subtitle'] ?? '').toString();
     book['description'] = (book['description'] ?? '').toString();
-    book['author_name'] = (book['author_name'] ?? '').toString();
-    book['author_bio'] = (book['author_bio'] ?? '').toString();
+    book['author'] = (book['author'] ?? book['author_name'] ?? '').toString();
+    book['authorBio'] =
+        (book['authorBio'] ?? book['author_bio'] ?? '').toString();
     book['category'] = _bookCategories.contains(book['category'])
         ? book['category']
         : 'Fiction';
     book['language'] = _bookLanguages.contains(book['language'])
         ? book['language']
         : 'English';
-    book['end_note'] = (book['end_note'] ?? 'THE END').toString();
-    book['paper_theme'] = _PaperTheme.fromRaw(book['paper_theme']).id;
+    book['endNote'] =
+        (book['endNote'] ?? book['end_note'] ?? 'THE END').toString();
+    book['paperTheme'] = _PaperTheme.fromRaw(
+      book['paperTheme'] ?? book['paper_theme'] ?? book['paperTone'],
+    ).id;
     book['status'] = (book['status'] ?? 'draft').toString();
     book['visibility'] =
         (book['visibility'] ?? 'public') == 'private' ? 'private' : 'public';
-    book['pricing_mode'] =
-        (book['pricing_mode'] ?? 'free') == 'paid' ? 'paid' : 'free';
-    book['price_cents'] = (book['price_cents'] is num)
-        ? (book['price_cents'] as num).toInt()
-        : 0;
+    book['pricingMode'] =
+        (book['pricingMode'] ?? book['pricing_mode'] ?? 'free') == 'paid'
+            ? 'paid'
+            : 'free';
+    final rawPrice = book['priceCents'] ?? book['price_cents'];
+    book['priceCents'] = rawPrice is num ? rawPrice.toInt() : 0;
     book['currency'] = (book['currency'] ?? 'INR').toString();
-    book['chapters'] = _normaliseChapters(book['chapters']);
+    book['cfBookId'] = (book['cfBookId'] ?? book['cf_book_id'] ?? '').toString();
+    book['cfManagementToken'] =
+        (book['cfManagementToken'] ?? book['cf_management_token'] ?? '')
+            .toString();
+    book['cfRecoveryCode'] =
+        (book['cfRecoveryCode'] ?? book['cf_recovery_code'] ?? '').toString();
+    book['shareToken'] =
+        (book['shareToken'] ?? book['share_token'] ?? '').toString();
+    book['readUrl'] = (book['readUrl'] ?? book['read_url'] ?? '').toString();
+    book['coverUrl'] = (book['coverUrl'] ?? book['cover_url'] ?? '').toString();
+    book['coverImage'] = book['coverImage'] ?? book['cover_base64'];
+    final rawPageCount = book['pageCount'] ?? book['page_count'];
+    book['pageCount'] = rawPageCount is num ? rawPageCount.toInt() : 0;
+    final rawChapterCount = book['chapterCount'] ?? book['chapter_count'];
+    book['chapterCount'] =
+        rawChapterCount is num ? rawChapterCount.toInt() : 0;
+    book['publishedAt'] =
+        (book['publishedAt'] ?? book['published_at'] ?? '').toString();
+    book['chapters'] = _normaliseChapters(
+      book['chapters'] ?? book['chapters_json'],
+    );
     return book;
   }
 
+  Map<String, dynamic> _toSupabaseRow(Map<String, dynamic> book) {
+    final chapters = _normaliseChapters(book['chapters']);
+    final cfBookId = (book['cfBookId'] ?? '').toString().trim();
+    final cfMgmtToken = (book['cfManagementToken'] ?? '').toString().trim();
+    final cfRecCode = (book['cfRecoveryCode'] ?? '').toString().trim();
+    final shareToken = (book['shareToken'] ?? '').toString().trim();
+    final readUrl = (book['readUrl'] ?? '').toString().trim();
+    final coverUrl = (book['coverUrl'] ?? '').toString().trim();
+    final publishedAt = (book['publishedAt'] ?? '').toString().trim();
+    final coverImage = book['coverImage'];
+
+    return <String, dynamic>{
+      'title': (book['title'] ?? 'Untitled Novel').toString().trim().isEmpty
+          ? 'Untitled Novel'
+          : (book['title'] ?? 'Untitled Novel').toString().trim(),
+      'subtitle': (book['subtitle'] ?? '').toString(),
+      'description': (book['description'] ?? '').toString(),
+      'author_name': (book['author'] ?? '').toString(),
+      'author_bio': (book['authorBio'] ?? '').toString(),
+      'category': _bookCategories.contains(book['category'])
+          ? book['category']
+          : 'Fiction',
+      'language': _bookLanguages.contains(book['language'])
+          ? book['language']
+          : 'English',
+      'end_note': (book['endNote'] ?? 'THE END').toString(),
+      'paper_theme': _PaperTheme.fromRaw(book['paperTheme']).id,
+      'status': (book['status'] ?? 'draft').toString(),
+      'visibility':
+          book['visibility'] == 'private' ? 'private' : 'public',
+      'pricing_mode': book['pricingMode'] == 'paid' ? 'paid' : 'free',
+      'price_cents':
+          book['priceCents'] is num ? (book['priceCents'] as num).toInt() : 0,
+      'currency': (book['currency'] ?? 'INR').toString(),
+      'cf_book_id': cfBookId.isEmpty ? null : cfBookId,
+      'cf_management_token': cfMgmtToken.isEmpty ? null : cfMgmtToken,
+      'cf_recovery_code': cfRecCode.isEmpty ? null : cfRecCode,
+      'share_token': shareToken.isEmpty ? null : shareToken,
+      'read_url': readUrl.isEmpty ? null : readUrl,
+      'cover_url': coverUrl.isEmpty ? null : coverUrl,
+      'cover_base64':
+          coverImage is String && coverImage.isNotEmpty ? coverImage : null,
+      'page_count':
+          book['pageCount'] is num ? (book['pageCount'] as num).toInt() : 0,
+      'chapter_count': chapters.length,
+      'chapters_json': chapters,
+      'published_at': publishedAt.isEmpty ? null : publishedAt,
+    };
+  }
+
   Future<void> _loadBooks() async {
-    final user = _user;
-    if (user == null) {
-      if (!mounted) return;
-      setState(() {
-        _loading = false;
-        _loadError = null;
-        _books = <Map<String, dynamic>>[];
-      });
+    final supabase = _supabase;
+    final user = _currentUser;
+    if (supabase == null || user == null) {
+      if (mounted) setState(() => _loading = false);
       return;
     }
 
-    if (mounted) {
-      setState(() {
-        _loading = true;
-        _loadError = null;
-      });
-    }
+    setState(() {
+      _loading = true;
+      _syncError = false;
+    });
 
     try {
-      final rows = await _supabase
-          .from(_booksTable)
+      final rows = await supabase
+          .from(_novelDeskTable)
           .select()
-          .eq('owner_id', user.id)
+          .eq('user_id', user.id)
           .order('updated_at', ascending: false);
 
       final books = rows
           .whereType<Map>()
-          .map((item) => _normaliseBook(Map<String, dynamic>.from(item)))
+          .map((row) => _normaliseBook(Map<String, dynamic>.from(row)))
           .toList();
 
       if (!mounted) return;
@@ -546,20 +824,97 @@ class _AuthorScreenState extends State<AuthorScreen> {
         _books = books;
         _loading = false;
       });
-    } on PostgrestException catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _loading = false;
-        _loadError = e.message.isNotEmpty
-            ? e.message
-            : 'Could not load your cloud library from Supabase.';
-      });
+      unawaited(_refreshAllAnalytics(books));
     } catch (_) {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _loadError = 'Could not reach Supabase. Check your connection and retry.';
+        _syncError = true;
       });
+      _message('Could not load your Novel Desk from Supabase.');
+    }
+  }
+
+  Future<void> _refreshAllAnalytics(List<Map<String, dynamic>> books) async {
+    for (final book in books) {
+      final cfBookId = (book['cfBookId'] ?? '').toString().trim();
+      if (cfBookId.isEmpty) continue;
+      unawaited(_fetchAnalyticsForBook(book));
+    }
+  }
+
+  Future<_BookAnalytics?> _fetchAnalyticsForBook(
+    Map<String, dynamic> book,
+  ) async {
+    final cfBookId = (book['cfBookId'] ?? '').toString().trim();
+    if (cfBookId.isEmpty) return null;
+    final shareToken = (book['shareToken'] ?? '').toString().trim();
+    final isPrivate = book['visibility'] == 'private';
+
+    final uri = Uri.parse(
+      '$_workerApiBaseUrl/api/publish/books/${Uri.encodeComponent(cfBookId)}/analytics'
+      '${isPrivate && shareToken.isNotEmpty ? '?token=${Uri.encodeQueryComponent(shareToken)}' : ''}',
+    );
+
+    try {
+      final res = await http.get(uri).timeout(const Duration(seconds: 10));
+      if (res.statusCode != 200) return null;
+      final decoded = jsonDecode(res.body);
+      if (decoded is! Map || decoded['analytics'] is! Map) return null;
+      final analytics = _BookAnalytics.fromJson(
+        Map<String, dynamic>.from(decoded['analytics'] as Map),
+      );
+      if (mounted) {
+        setState(() => _analyticsByBookId[cfBookId] = analytics);
+      }
+      return analytics;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> _saveBook(
+    Map<String, dynamic> target, {
+    bool showMessage = false,
+  }) async {
+    final supabase = _supabase;
+    final user = _currentUser;
+    final bookId = (target['id'] ?? '').toString();
+    if (supabase == null || user == null || bookId.isEmpty) return false;
+
+    if (mounted) setState(() => _saving = true);
+    try {
+      final payload = _toSupabaseRow(target);
+      final updatedRow = await supabase
+          .from(_novelDeskTable)
+          .update(payload)
+          .eq('id', bookId)
+          .eq('user_id', user.id)
+          .select()
+          .single();
+
+      final normalised = _normaliseBook(Map<String, dynamic>.from(updatedRow));
+      if (!mounted) return true;
+      setState(() {
+        final idx = _books.indexWhere((b) => b['id'] == bookId);
+        if (idx >= 0) {
+          _books[idx] = normalised;
+        }
+        if (_book?['id'] == bookId) {
+          _book = normalised;
+        }
+        _syncError = false;
+      });
+      if (showMessage) _message('Saved to Supabase.');
+      return true;
+    } catch (_) {
+      if (mounted) setState(() => _syncError = true);
+      if (showMessage) {
+        _message('Could not save right now. Check your connection.');
+      }
+      return false;
+    } finally {
+      if (mounted) setState(() => _saving = false);
     }
   }
 
@@ -573,108 +928,330 @@ class _AuthorScreenState extends State<AuthorScreen> {
     }
     _book!['title'] = _titleController.text;
     _book!['subtitle'] = _subtitleController.text;
-    _book!['author_name'] = _authorController.text;
-    _book!['end_note'] = _endNoteController.text;
-    _book!['paper_theme'] = _paperTheme.id;
+    _book!['author'] = _authorController.text;
+    _book!['endNote'] = _endNoteController.text;
+    _book!['paperTheme'] = _paperTheme.id;
   }
 
   void _scheduleSave() {
     _saveTimer?.cancel();
-    _saveTimer = Timer(const Duration(milliseconds: 900), () {
-      unawaited(_saveCurrentBook());
+    _saveTimer = Timer(const Duration(milliseconds: 900), () async {
+      if (_book == null) return;
+      _syncControllersToBook();
+      await _saveBook(_book!);
     });
-  }
-
-  Future<bool> _saveCurrentBook({bool showMessage = false}) async {
-    final user = _user;
-    final book = _book;
-    if (user == null || book == null) return false;
-    final bookId = (book['id'] ?? '').toString();
-    if (bookId.isEmpty) return false;
-
-    _syncControllersToBook();
-    if (mounted) {
-      setState(() {
-        _saving = true;
-        _saveError = false;
-      });
-    }
-
-    try {
-      final updated = await _supabase
-          .from(_booksTable)
-          .update(<String, dynamic>{
-            'title': book['title'],
-            'subtitle': book['subtitle'],
-            'description': book['description'],
-            'author_name': book['author_name'],
-            'author_bio': book['author_bio'],
-            'category': book['category'],
-            'language': book['language'],
-            'end_note': book['end_note'],
-            'paper_theme': book['paper_theme'],
-            'cover_url': book['cover_url'],
-            'cover_path': book['cover_path'],
-            'chapters': book['chapters'],
-          })
-          .eq('id', bookId)
-          .eq('owner_id', user.id)
-          .select()
-          .single();
-
-      final normalised = _normaliseBook(Map<String, dynamic>.from(updated));
-      if (!mounted) return true;
-      setState(() {
-        _book = normalised;
-        final idx = _books.indexWhere((b) => b['id'] == bookId);
-        if (idx >= 0) {
-          _books[idx] = normalised;
-        }
-        _saving = false;
-        _saveError = false;
-      });
-      if (showMessage) _message('Saved to Supabase cloud.');
-      return true;
-    } catch (_) {
-      if (!mounted) return false;
-      setState(() {
-        _saving = false;
-        _saveError = true;
-      });
-      if (showMessage) {
-        _message('Cloud save failed. Check connection and try again.');
-      }
-      return false;
-    }
   }
 
   Future<void> _setPaperTheme(_PaperTheme theme) async {
     if (_book == null) return;
     _saveTimer?.cancel();
     setState(() => _paperTheme = theme);
-    _book!['paper_theme'] = theme.id;
-    await _saveCurrentBook();
+    _syncControllersToBook();
+    await _saveBook(_book!);
+  }
+
+  List<Map<String, dynamic>> _chaptersForWorker(Map<String, dynamic> book) {
+    final chapters = _normaliseChapters(book['chapters']);
+    return chapters.map((ch) {
+      final rawImages = ch['images'] is List ? ch['images'] as List : const [];
+      final workerImages = <Map<String, dynamic>>[];
+      for (final img in rawImages) {
+        if (img is Map) {
+          final existingDataUrl = (img['dataUrl'] ?? '').toString();
+          if (existingDataUrl.startsWith('data:image/')) {
+            workerImages.add(<String, dynamic>{
+              'name': (img['name'] ?? ch['title'] ?? 'Illustration').toString(),
+              'dataUrl': existingDataUrl,
+            });
+            continue;
+          }
+          final bytes = _decodeImage(img);
+          if (bytes != null && bytes.isNotEmpty) {
+            workerImages.add(<String, dynamic>{
+              'name': (img['name'] ?? ch['title'] ?? 'Illustration').toString(),
+              'dataUrl': _bytesToDataUrl(bytes),
+            });
+          }
+        }
+      }
+      return <String, dynamic>{
+        'id': (ch['id'] ?? 'ch_1').toString(),
+        'title': (ch['title'] ?? 'Untitled Chapter').toString(),
+        'body': (ch['body'] ?? '').toString(),
+        'images': workerImages,
+      };
+    }).toList();
+  }
+
+  String _extractWorkerError(http.Response response, String fallback) {
+    try {
+      final decoded = jsonDecode(response.body);
+      if (decoded is Map && decoded['error'] != null) {
+        return decoded['error'].toString();
+      }
+    } catch (_) {}
+    return fallback;
+  }
+
+  Future<Map<String, dynamic>> _publishOrUpdateCloudflare(
+    Map<String, dynamic> targetBook,
+    _PublishFormValue form,
+  ) async {
+    final isPrivate = form.visibility == 'private';
+    final cfBookId = (targetBook['cfBookId'] ?? '').toString().trim();
+    final cfMgmtToken =
+        (targetBook['cfManagementToken'] ?? '').toString().trim();
+    final subtitle = (targetBook['subtitle'] ?? '').toString().trim();
+    final endNote = (targetBook['endNote'] ?? 'THE END').toString().trim();
+    final paperTheme = _PaperTheme.fromRaw(targetBook['paperTheme']).id;
+
+    final workerContent = <String, dynamic>{
+      'chapters': _chaptersForWorker(targetBook),
+      'paperTone': paperTheme,
+      'settings': <String, dynamic>{
+        'layout': 'spread',
+        'paperTone': paperTheme,
+        'showPageNumbers': true,
+      },
+    };
+
+    final coverDataUrl = _coverDataUrlForBook(targetBook);
+
+    if (cfBookId.isNotEmpty && cfMgmtToken.isNotEmpty) {
+      final patchUri = Uri.parse(
+        '$_workerApiBaseUrl/api/publish/manage/books/${Uri.encodeComponent(cfBookId)}',
+      );
+      final res = await http
+          .patch(
+            patchUri,
+            headers: <String, String>{
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer $cfMgmtToken',
+            },
+            body: jsonEncode(<String, dynamic>{
+              'title': form.title,
+              'subtitle': subtitle,
+              'description': form.description,
+              'endNote': endNote.isEmpty ? 'THE END' : endNote,
+              'category': form.category,
+              'language': form.language,
+              'visibility': isPrivate ? 'private' : 'public',
+              'status': 'published',
+              'paperTheme': paperTheme,
+              'coverDataUrl': coverDataUrl,
+              'author': <String, dynamic>{
+                'displayName': form.authorName,
+                'bio': form.authorBio,
+              },
+              'content': workerContent,
+            }),
+          )
+          .timeout(const Duration(seconds: 45));
+
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        throw StateError(
+          _extractWorkerError(res, 'Could not update published book.'),
+        );
+      }
+
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final next = Map<String, dynamic>.from(targetBook);
+      next['title'] = form.title;
+      next['description'] = form.description;
+      next['category'] = form.category;
+      next['language'] = form.language;
+      next['author'] = form.authorName;
+      next['authorBio'] = form.authorBio;
+      next['visibility'] = isPrivate ? 'private' : 'public';
+      next['status'] = 'published';
+      next['shareToken'] = isPrivate
+          ? (data['shareToken'] ?? next['shareToken'] ?? '').toString()
+          : '';
+      next['readUrl'] = (data['readUrl'] ?? _bookShareLink(next)).toString();
+      next['coverUrl'] =
+          (data['coverUrl'] ?? next['coverUrl'] ?? '').toString();
+      next['pageCount'] = data['pageCount'] is num
+          ? (data['pageCount'] as num).toInt()
+          : (next['pageCount'] ?? 0);
+      next['chapterCount'] = data['chapterCount'] is num
+          ? (data['chapterCount'] as num).toInt()
+          : _chaptersForWorker(targetBook).length;
+      if ((next['publishedAt'] ?? '').toString().isEmpty) {
+        next['publishedAt'] = DateTime.now().toUtc().toIso8601String();
+      }
+      return next;
+    }
+
+    // First-time publish to Cloudflare Worker (R2 + D1)
+    final postUri = Uri.parse('$_workerApiBaseUrl/api/publish/books');
+    final res = await http
+        .post(
+          postUri,
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(<String, dynamic>{
+            'title': form.title,
+            'subtitle': subtitle,
+            'description': form.description,
+            'endNote': endNote.isEmpty ? 'THE END' : endNote,
+            'category': form.category,
+            'language': form.language,
+            'visibility': isPrivate ? 'private' : 'public',
+            'paperTheme': paperTheme,
+            'coverDataUrl': coverDataUrl,
+            'author': <String, dynamic>{
+              'displayName': form.authorName,
+              'bio': form.authorBio,
+            },
+            'content': workerContent,
+          }),
+        )
+        .timeout(const Duration(seconds: 45));
+
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw StateError(
+        _extractWorkerError(res, 'Could not publish book to Cloudflare.'),
+      );
+    }
+
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final newCfBookId = (data['bookId'] ?? '').toString();
+    final newShareToken =
+        isPrivate ? (data['shareToken'] ?? '').toString() : '';
+
+    final next = Map<String, dynamic>.from(targetBook);
+    next['title'] = form.title;
+    next['description'] = form.description;
+    next['category'] = form.category;
+    next['language'] = form.language;
+    next['author'] = form.authorName;
+    next['authorBio'] = form.authorBio;
+    next['visibility'] = isPrivate ? 'private' : 'public';
+    next['status'] = 'published';
+    next['cfBookId'] = newCfBookId;
+    next['cfManagementToken'] = (data['managementToken'] ?? '').toString();
+    next['cfRecoveryCode'] = (data['recoveryCode'] ?? '').toString();
+    next['shareToken'] = newShareToken;
+    next['readUrl'] = (data['readUrl'] ??
+            (isPrivate && newShareToken.isNotEmpty
+                ? _privateShareUrl(newShareToken)
+                : _publicBookUrl(newCfBookId)))
+        .toString();
+    next['coverUrl'] = (data['coverUrl'] ?? '').toString();
+    next['pageCount'] = data['pageCount'] is num
+        ? (data['pageCount'] as num).toInt()
+        : (next['pageCount'] ?? 0);
+    next['chapterCount'] = data['chapterCount'] is num
+        ? (data['chapterCount'] as num).toInt()
+        : _chaptersForWorker(targetBook).length;
+    next['publishedAt'] = DateTime.now().toUtc().toIso8601String();
+    return next;
+  }
+
+  Future<bool> _patchCloudflareManage(
+    Map<String, dynamic> book,
+    Map<String, dynamic> patch, {
+    bool showError = true,
+  }) async {
+    final cfBookId = (book['cfBookId'] ?? '').toString().trim();
+    final cfMgmtToken = (book['cfManagementToken'] ?? '').toString().trim();
+    if (cfBookId.isEmpty || cfMgmtToken.isEmpty) {
+      return true;
+    }
+
+    try {
+      final uri = Uri.parse(
+        '$_workerApiBaseUrl/api/publish/manage/books/${Uri.encodeComponent(cfBookId)}',
+      );
+      final res = await http
+          .patch(
+            uri,
+            headers: <String, String>{
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer $cfMgmtToken',
+            },
+            body: jsonEncode(patch),
+          )
+          .timeout(const Duration(seconds: 20));
+
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        if (showError) {
+          _message(_extractWorkerError(res, 'Could not sync change online.'));
+        }
+        return false;
+      }
+
+      final data = jsonDecode(res.body);
+      if (data is Map) {
+        if (data.containsKey('readUrl')) {
+          book['readUrl'] = (data['readUrl'] ?? '').toString();
+        }
+        if (data.containsKey('shareToken')) {
+          book['shareToken'] = (data['shareToken'] ?? '').toString();
+        } else if (patch['visibility'] == 'public') {
+          book['shareToken'] = '';
+        }
+        if (data['coverUrl'] != null) {
+          book['coverUrl'] = data['coverUrl'].toString();
+        }
+      }
+      return true;
+    } catch (_) {
+      if (showError) {
+        _message('Could not reach Cloudflare storage right now.');
+      }
+      return false;
+    }
+  }
+
+  Future<bool> _deleteFromCloudflare(Map<String, dynamic> book) async {
+    final cfBookId = (book['cfBookId'] ?? '').toString().trim();
+    final cfMgmtToken = (book['cfManagementToken'] ?? '').toString().trim();
+    if (cfBookId.isEmpty || cfMgmtToken.isEmpty) return true;
+
+    try {
+      final uri = Uri.parse(
+        '$_workerApiBaseUrl/api/publish/manage/books/${Uri.encodeComponent(cfBookId)}',
+      );
+      final res = await http.delete(
+        uri,
+        headers: <String, String>{'Authorization': 'Bearer $cfMgmtToken'},
+      ).timeout(const Duration(seconds: 20));
+      return res.statusCode == 200 || res.statusCode == 404;
+    } catch (_) {
+      _message('Could not remove published files from Cloudflare right now.');
+      return false;
+    }
   }
 
   Future<void> _createBook() async {
-    final user = _user;
-    if (user == null) {
-      _message('Please sign in to create a book on the cloud.');
+    final supabase = _supabase;
+    final user = _currentUser;
+    if (supabase == null || user == null) {
+      _message('Sign in first to create a book.');
       return;
     }
 
     final result = await showDialog<_NewBookDraft>(
       context: context,
-      builder: (_) => const _NewBookDialog(),
+      builder: (_) => _NewBookDialog(defaultAuthor: _defaultAuthorName),
     );
     if (result == null || !mounted) return;
 
+    final initialChapters = <Map<String, dynamic>>[
+      <String, dynamic>{
+        'id': 'ch_1',
+        'title': 'Chapter I',
+        'body': '',
+        'images': <dynamic>[],
+      },
+    ];
+
     setState(() => _saving = true);
     try {
-      final inserted = await _supabase
-          .from(_booksTable)
+      final inserted = await supabase
+          .from(_novelDeskTable)
           .insert(<String, dynamic>{
-            'owner_id': user.id,
+            'user_id': user.id,
             'title': result.title,
             'subtitle': result.subtitle,
             'author_name': result.author,
@@ -685,36 +1262,28 @@ class _AuthorScreenState extends State<AuthorScreen> {
             'pricing_mode': 'free',
             'price_cents': 0,
             'currency': 'INR',
-            'chapters': <Map<String, dynamic>>[
-              <String, dynamic>{
-                'id': 'ch_1',
-                'title': 'Chapter I',
-                'body': '',
-                'images': <dynamic>[],
-              },
-            ],
+            'chapter_count': 1,
+            'chapters_json': initialChapters,
           })
           .select()
           .single();
 
       final book = _normaliseBook(Map<String, dynamic>.from(inserted));
       if (!mounted) return;
-      setState(() {
-        _books.insert(0, book);
-        _saving = false;
-      });
+      setState(() => _books.insert(0, book));
       await _openBook(book);
     } catch (_) {
-      if (!mounted) return;
-      setState(() => _saving = false);
-      _message('Could not create book on Supabase.');
+      _message('Could not create novel in Supabase.');
+    } finally {
+      if (mounted) setState(() => _saving = false);
     }
   }
 
   Future<void> _openBook(Map<String, dynamic> book) async {
     _saveTimer?.cancel();
     if (_book != null) {
-      await _saveCurrentBook();
+      _syncControllersToBook();
+      await _saveBook(_book!);
     }
     if (!mounted) return;
 
@@ -732,18 +1301,17 @@ class _AuthorScreenState extends State<AuthorScreen> {
 
     setState(() {
       _book = selected;
-      _paperTheme = _PaperTheme.fromRaw(selected['paper_theme']);
+      _paperTheme = _PaperTheme.fromRaw(selected['paperTheme']);
       _chapterIndex = 0;
       _flipPageIndex = 0;
       _flipPreview = false;
       _landscapePreview = false;
-      _saveError = false;
       _bold = false;
       _italic = false;
       _titleController.text = (selected['title'] ?? '').toString();
       _subtitleController.text = (selected['subtitle'] ?? '').toString();
-      _authorController.text = (selected['author_name'] ?? '').toString();
-      _endNoteController.text = (selected['end_note'] ?? 'THE END').toString();
+      _authorController.text = (selected['author'] ?? '').toString();
+      _endNoteController.text = (selected['endNote'] ?? 'THE END').toString();
       _chapterTitleController.text =
           (chapters.first['title'] ?? 'Chapter I').toString();
       _bodyController.text = (chapters.first['body'] ?? '').toString();
@@ -755,7 +1323,10 @@ class _AuthorScreenState extends State<AuthorScreen> {
     if (_landscapePreview) {
       await _restorePortraitAndSystemUi();
     }
-    await _saveCurrentBook();
+    if (_book != null) {
+      _syncControllersToBook();
+      await _saveBook(_book!);
+    }
     if (!mounted) return;
     setState(() {
       _book = null;
@@ -763,6 +1334,7 @@ class _AuthorScreenState extends State<AuthorScreen> {
       _landscapePreview = false;
       _flipPageIndex = 0;
     });
+    unawaited(_refreshAllAnalytics(_books));
   }
 
   Future<void> _selectChapter(int index) async {
@@ -778,7 +1350,7 @@ class _AuthorScreenState extends State<AuthorScreen> {
           (chapters[index]['title'] ?? '').toString();
       _bodyController.text = (chapters[index]['body'] ?? '').toString();
     });
-    await _saveCurrentBook();
+    if (_book != null) await _saveBook(_book!);
   }
 
   Future<void> _addChapter() async {
@@ -786,9 +1358,8 @@ class _AuthorScreenState extends State<AuthorScreen> {
     _saveTimer?.cancel();
     _syncControllersToBook();
     final chapters = _chapters;
-    final newId = 'ch_${DateTime.now().microsecondsSinceEpoch}';
     chapters.add(<String, dynamic>{
-      'id': newId,
+      'id': 'ch_${DateTime.now().microsecondsSinceEpoch}',
       'title': 'Chapter ${chapters.length + 1}',
       'body': '',
       'images': <dynamic>[],
@@ -800,7 +1371,7 @@ class _AuthorScreenState extends State<AuthorScreen> {
       _bodyController.clear();
       _flipPreview = false;
     });
-    await _saveCurrentBook();
+    await _saveBook(_book!);
   }
 
   Future<void> _deleteChapter() async {
@@ -811,19 +1382,11 @@ class _AuthorScreenState extends State<AuthorScreen> {
     }
     final confirmed = await _confirm(
       'Delete chapter?',
-      'Remove this chapter and its illustrations from the cloud book.',
+      'Remove this chapter and its images.',
     );
     if (!confirmed || !mounted) return;
-
     _saveTimer?.cancel();
-    final removed = chapters.removeAt(_chapterIndex);
-    final removedImages = removed['images'] as List<dynamic>? ?? <dynamic>[];
-    final pathsToRemove = removedImages
-        .whereType<Map>()
-        .map((img) => (img['path'] ?? '').toString())
-        .where((p) => p.isNotEmpty)
-        .toList();
-
+    chapters.removeAt(_chapterIndex);
     _book!['chapters'] = chapters;
     _chapterIndex = (_chapterIndex - 1).clamp(0, chapters.length - 1).toInt();
     setState(() {
@@ -832,13 +1395,7 @@ class _AuthorScreenState extends State<AuthorScreen> {
       _bodyController.text = (chapters[_chapterIndex]['body'] ?? '').toString();
       _flipPreview = false;
     });
-    await _saveCurrentBook();
-
-    if (pathsToRemove.isNotEmpty) {
-      try {
-        await _supabase.storage.from(_booksBucket).remove(pathsToRemove);
-      } catch (_) {}
-    }
+    await _saveBook(_book!);
   }
 
   Future<bool> _confirm(String title, String body) async {
@@ -864,44 +1421,34 @@ class _AuthorScreenState extends State<AuthorScreen> {
   }
 
   Future<void> _deleteBook(Map<String, dynamic> book) async {
-    final user = _user;
-    if (user == null) return;
+    final supabase = _supabase;
+    final user = _currentUser;
+    if (supabase == null || user == null) return;
+
     final confirmed = await _confirm(
       'Delete book?',
-      'This permanently deletes this book and its uploaded images from Supabase cloud.',
+      'This removes this book from your Novel Desk and deletes any published files on Cloudflare.',
     );
     if (!confirmed || !mounted) return;
 
     final bookId = (book['id'] ?? '').toString();
-    final paths = <String>[];
-    final coverPath = (book['cover_path'] ?? '').toString();
-    if (coverPath.isNotEmpty) paths.add(coverPath);
-    for (final ch in _normaliseChapters(book['chapters'])) {
-      final imgs = ch['images'] as List<dynamic>? ?? <dynamic>[];
-      for (final img in imgs) {
-        if (img is Map) {
-          final p = (img['path'] ?? '').toString();
-          if (p.isNotEmpty) paths.add(p);
-        }
-      }
-    }
+    final cfBookId = (book['cfBookId'] ?? '').toString();
 
+    setState(() => _saving = true);
     try {
-      await _supabase
-          .from(_booksTable)
+      final cfDeleted = await _deleteFromCloudflare(book);
+      if (!cfDeleted) return;
+
+      await supabase
+          .from(_novelDeskTable)
           .delete()
           .eq('id', bookId)
-          .eq('owner_id', user.id);
-
-      if (paths.isNotEmpty) {
-        try {
-          await _supabase.storage.from(_booksBucket).remove(paths);
-        } catch (_) {}
-      }
+          .eq('user_id', user.id);
 
       if (!mounted) return;
       setState(() {
         _books.removeWhere((b) => b['id'] == bookId);
+        if (cfBookId.isNotEmpty) _analyticsByBookId.remove(cfBookId);
         if (_book?['id'] == bookId) {
           _book = null;
           _flipPreview = false;
@@ -910,15 +1457,17 @@ class _AuthorScreenState extends State<AuthorScreen> {
       _message('Book deleted.');
     } catch (_) {
       _message('Could not delete book from Supabase.');
+    } finally {
+      if (mounted) setState(() => _saving = false);
     }
   }
 
-  _DetectedImage? _detectImageType(Uint8List bytes) {
+  bool _isSupportedImage(Uint8List bytes) {
     if (bytes.length >= 3 &&
         bytes[0] == 0xFF &&
         bytes[1] == 0xD8 &&
         bytes[2] == 0xFF) {
-      return const _DetectedImage(mime: 'image/jpeg', ext: 'jpg');
+      return true;
     }
     if (bytes.length >= 8 &&
         bytes[0] == 0x89 &&
@@ -929,7 +1478,7 @@ class _AuthorScreenState extends State<AuthorScreen> {
         bytes[5] == 0x0A &&
         bytes[6] == 0x1A &&
         bytes[7] == 0x0A) {
-      return const _DetectedImage(mime: 'image/png', ext: 'png');
+      return true;
     }
     if (bytes.length >= 12 &&
         bytes[0] == 0x52 &&
@@ -940,113 +1489,66 @@ class _AuthorScreenState extends State<AuthorScreen> {
         bytes[9] == 0x45 &&
         bytes[10] == 0x42 &&
         bytes[11] == 0x50) {
-      return const _DetectedImage(mime: 'image/webp', ext: 'webp');
+      return true;
     }
-    return null;
-  }
-
-  Future<Map<String, String>?> _uploadImageToCloud({
-    required Uint8List bytes,
-    required String folder,
-    required String prefix,
-  }) async {
-    final user = _user;
-    if (user == null) return null;
-    final info = _detectImageType(bytes);
-    if (info == null) {
-      _message('Please choose a valid JPEG, PNG, or WebP image.');
-      return null;
-    }
-    if (bytes.length > _maxImageBytes) {
-      _message('Image exceeds the 5 MB cloud limit.');
-      return null;
-    }
-
-    final objectPath =
-        '${user.id}/$folder/${prefix}_${_generateRandomToken(12)}.${info.ext}';
-    await _supabase.storage.from(_booksBucket).uploadBinary(
-          objectPath,
-          bytes,
-          fileOptions: FileOptions(contentType: info.mime, upsert: false),
-        );
-    final url = _supabase.storage.from(_booksBucket).getPublicUrl(objectPath);
-    _imageBytesCache[url] = bytes;
-    return <String, String>{'path': objectPath, 'url': url};
+    return false;
   }
 
   Future<void> _pickCoverImage() async {
-    if (_book == null || _uploadingAsset) return;
-    final bookId = (_book!['id'] ?? '').toString();
+    if (_book == null) return;
     try {
       final file = await FilePicker.pickFile(type: FileType.image);
       if (file == null) return;
       final bytes = await file.readAsBytes();
       if (bytes.isEmpty || !mounted) return;
-
-      setState(() => _uploadingAsset = true);
-      final oldPath = (_book!['cover_path'] ?? '').toString();
-      final uploaded = await _uploadImageToCloud(
-        bytes: bytes,
-        folder: bookId,
-        prefix: 'cover',
-      );
-      if (uploaded == null || !mounted) return;
-
-      _book!['cover_url'] = uploaded['url'];
-      _book!['cover_path'] = uploaded['path'];
-      setState(() {});
-      await _saveCurrentBook(showMessage: true);
-
-      if (oldPath.isNotEmpty) {
-        try {
-          await _supabase.storage.from(_booksBucket).remove(<String>[oldPath]);
-        } catch (_) {}
+      if (!_isSupportedImage(bytes)) {
+        _message('Please choose a valid JPEG, PNG, or WebP image.');
+        return;
       }
+      if (bytes.length > _maxImageBytes) {
+        _message('Cover image exceeds the 5 MB limit.');
+        return;
+      }
+      _book!['coverImage'] = base64Encode(bytes);
+      setState(() {});
+      _syncControllersToBook();
+      await _saveBook(_book!, showMessage: true);
     } catch (_) {
-      _message('Could not upload cover image to Supabase.');
-    } finally {
-      if (mounted) setState(() => _uploadingAsset = false);
+      _message('Could not set cover image.');
     }
   }
 
   Future<void> _insertImage() async {
-    if (_book == null || _uploadingAsset) return;
-    final bookId = (_book!['id'] ?? '').toString();
+    if (_book == null) return;
     final chapters = _chapters;
     if (_chapterIndex < 0 || _chapterIndex >= chapters.length) return;
-
     try {
       final file = await FilePicker.pickFile(type: FileType.image);
       if (file == null) return;
       final bytes = await file.readAsBytes();
       if (bytes.isEmpty || !mounted) return;
-
-      setState(() => _uploadingAsset = true);
-      final chapterId = (chapters[_chapterIndex]['id'] ?? 'ch_$_chapterIndex')
-          .toString();
-      final uploaded = await _uploadImageToCloud(
-        bytes: bytes,
-        folder: '$bookId/$chapterId',
-        prefix: 'img',
-      );
-      if (uploaded == null || !mounted) return;
-
+      if (!_isSupportedImage(bytes)) {
+        _message('Please choose a valid JPEG, PNG, or WebP image.');
+        return;
+      }
+      if (bytes.length > _maxImageBytes) {
+        _message('Image exceeds the 5 MB limit.');
+        return;
+      }
       final images = List<dynamic>.from(
         chapters[_chapterIndex]['images'] as List<dynamic>? ?? <dynamic>[],
       );
       images.add(<String, dynamic>{
         'name': file.name,
-        'url': uploaded['url'],
-        'path': uploaded['path'],
+        'data': base64Encode(bytes),
       });
       chapters[_chapterIndex]['images'] = images;
       _book!['chapters'] = chapters;
       setState(() {});
-      await _saveCurrentBook(showMessage: true);
+      _syncControllersToBook();
+      await _saveBook(_book!, showMessage: true);
     } catch (_) {
-      _message('Unable to upload illustration to Supabase.');
-    } finally {
-      if (mounted) setState(() => _uploadingAsset = false);
+      _message('Unable to insert image.');
     }
   }
 
@@ -1057,41 +1559,27 @@ class _AuthorScreenState extends State<AuthorScreen> {
       chapters[_chapterIndex]['images'] as List<dynamic>? ?? <dynamic>[],
     );
     if (index < 0 || index >= images.length) return;
-    final removed = images.removeAt(index);
+    images.removeAt(index);
     chapters[_chapterIndex]['images'] = images;
     _book!['chapters'] = chapters;
     setState(() {});
-    await _saveCurrentBook();
-
-    if (removed is Map) {
-      final path = (removed['path'] ?? '').toString();
-      final url = (removed['url'] ?? '').toString();
-      _imageBytesCache.remove(url);
-      if (path.isNotEmpty) {
-        try {
-          await _supabase.storage.from(_booksBucket).remove(<String>[path]);
-        } catch (_) {}
-      }
-    }
+    await _saveBook(_book!);
   }
 
-  Future<Uint8List?> _loadImageBytes(String? url, String? path) async {
-    if (url != null && url.isNotEmpty && _imageBytesCache.containsKey(url)) {
-      return _imageBytesCache[url];
+  Uint8List? _decodeImage(dynamic image) {
+    try {
+      if (image is Map && image['data'] != null) {
+        return base64Decode(image['data'].toString());
+      }
+      if (image is String && image.isNotEmpty) {
+        final cleaned =
+            image.contains(',') ? image.substring(image.indexOf(',') + 1) : image;
+        return base64Decode(cleaned);
+      }
+      return null;
+    } catch (_) {
+      return null;
     }
-    if (path != null && path.isNotEmpty) {
-      try {
-        final bytes =
-            await _supabase.storage.from(_booksBucket).download(path);
-        if (bytes.isNotEmpty) {
-          if (url != null && url.isNotEmpty) {
-            _imageBytesCache[url] = bytes;
-          }
-          return bytes;
-        }
-      } catch (_) {}
-    }
-    return null;
   }
 
   List<String> _makePages(String text) {
@@ -1122,14 +1610,14 @@ class _AuthorScreenState extends State<AuthorScreen> {
     final endNote = _endNoteController.text.trim().isEmpty
         ? 'THE END'
         : _endNoteController.text.trim();
-    final coverUrl = (_book?['cover_url'] ?? '').toString();
+    final coverBytes = _decodeImage(_book?['coverImage']);
 
     final sheets = <_FlipSheetData>[
       _FlipSheetData.cover(
         title: title,
         subtitle: subtitle,
         author: author,
-        imageUrl: coverUrl.isNotEmpty ? coverUrl : null,
+        image: coverBytes,
       ),
     ];
 
@@ -1150,16 +1638,16 @@ class _AuthorScreenState extends State<AuthorScreen> {
         chapter['images'] as List<dynamic>? ?? <dynamic>[],
       );
       for (final img in images) {
-        if (img is! Map) continue;
-        final url = (img['url'] ?? '').toString();
-        if (url.isEmpty) continue;
-        sheets.add(
-          _FlipSheetData.illustration(
-            caption: chapterTitle,
-            imageUrl: url,
-            pageNumber: pageCounter++,
-          ),
-        );
+        final bytes = _decodeImage(img);
+        if (bytes != null && bytes.isNotEmpty) {
+          sheets.add(
+            _FlipSheetData.illustration(
+              caption: chapterTitle,
+              image: bytes,
+              pageNumber: pageCounter++,
+            ),
+          );
+        }
       }
     }
 
@@ -1171,33 +1659,6 @@ class _AuthorScreenState extends State<AuthorScreen> {
       ),
     );
     return sheets;
-  }
-
-  Widget _renderSheetImage(String url) {
-    final cached = _imageBytesCache[url];
-    if (cached != null) {
-      return Image.memory(cached, fit: BoxFit.contain);
-    }
-    return Image.network(
-      url,
-      fit: BoxFit.contain,
-      loadingBuilder: (_, child, progress) {
-        if (progress == null) return child;
-        return const Center(
-          child: SizedBox(
-            width: 24,
-            height: 24,
-            child: CircularProgressIndicator(
-              strokeWidth: 2,
-              color: _authorGold,
-            ),
-          ),
-        );
-      },
-      errorBuilder: (_, __, ___) => const Center(
-        child: Icon(Icons.broken_image_outlined, color: _authorMuted, size: 32),
-      ),
-    );
   }
 
   Widget _buildFlipSheetWidget(_FlipSheetData sheet) {
@@ -1310,11 +1771,11 @@ class _AuthorScreenState extends State<AuthorScreen> {
         return Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            if (sheet.imageUrl != null) ...[
+            if (sheet.image != null) ...[
               Expanded(
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(6),
-                  child: _renderSheetImage(sheet.imageUrl!),
+                  child: Image.memory(sheet.image!, fit: BoxFit.contain),
                 ),
               ),
               SizedBox(height: compact ? 10 : 18),
@@ -1360,7 +1821,7 @@ class _AuthorScreenState extends State<AuthorScreen> {
       case _FlipKind.illustration:
         return Column(
           children: [
-            Expanded(child: _renderSheetImage(sheet.imageUrl!)),
+            Expanded(child: Image.memory(sheet.image!, fit: BoxFit.contain)),
             const SizedBox(height: 10),
             Text(
               sheet.caption,
@@ -1472,7 +1933,8 @@ class _AuthorScreenState extends State<AuthorScreen> {
       });
     } else {
       _saveTimer?.cancel();
-      unawaited(_saveCurrentBook());
+      _syncControllersToBook();
+      if (_book != null) unawaited(_saveBook(_book!));
       setState(() {
         _flipPageIndex = 0;
         _flipPreview = true;
@@ -1530,9 +1992,9 @@ class _AuthorScreenState extends State<AuthorScreen> {
               child: pw.Container(
                 width: 170,
                 height: 170,
-                decoration: pw.BoxDecoration(
+                decoration: const pw.BoxDecoration(
                   shape: pw.BoxShape.circle,
-                  color: const PdfColor(0.49, 0.31, 0.16, 0.06),
+                  color: PdfColor(0.49, 0.31, 0.16, 0.06),
                 ),
               ),
             ),
@@ -1560,7 +2022,8 @@ class _AuthorScreenState extends State<AuthorScreen> {
   Future<void> _exportPdf() async {
     if (_book == null) return;
     _saveTimer?.cancel();
-    await _saveCurrentBook();
+    _syncControllersToBook();
+    await _saveBook(_book!);
     if (!mounted) return;
 
     try {
@@ -1591,11 +2054,7 @@ class _AuthorScreenState extends State<AuthorScreen> {
       final endNote = _endNoteController.text.trim().isEmpty
           ? 'THE END'
           : _endNoteController.text.trim();
-
-      final coverBytes = await _loadImageBytes(
-        _book?['cover_url']?.toString(),
-        _book?['cover_path']?.toString(),
-      );
+      final coverBytes = _decodeImage(_book?['coverImage']);
 
       doc.addPage(
         pw.Page(
@@ -1703,11 +2162,7 @@ class _AuthorScreenState extends State<AuthorScreen> {
           chapter['images'] as List<dynamic>? ?? <dynamic>[],
         );
         for (final img in images) {
-          if (img is! Map) continue;
-          final bytes = await _loadImageBytes(
-            img['url']?.toString(),
-            img['path']?.toString(),
-          );
+          final bytes = _decodeImage(img);
           if (bytes == null || bytes.isEmpty) continue;
           try {
             doc.addPage(
@@ -1792,7 +2247,8 @@ class _AuthorScreenState extends State<AuthorScreen> {
   Future<void> _openExportSheet() async {
     if (_book == null) return;
     _saveTimer?.cancel();
-    await _saveCurrentBook();
+    _syncControllersToBook();
+    await _saveBook(_book!);
     if (!mounted) return;
 
     final mode = await showModalBottomSheet<String>(
@@ -1811,7 +2267,7 @@ class _AuthorScreenState extends State<AuthorScreen> {
                 ),
               ),
               subtitle: Text(
-                'Download a PDF or publish smoothly to Supabase cloud',
+                'Download a PDF or publish live as Public or Private',
               ),
             ),
             ListTile(
@@ -1827,10 +2283,14 @@ class _AuthorScreenState extends State<AuthorScreen> {
             ),
             ListTile(
               leading: const Icon(
-                Icons.cloud_upload_outlined,
+                Icons.public_outlined,
                 color: _authorGold,
               ),
-              title: const Text('Publish Book'),
+              title: Text(
+                (_book?['cfBookId'] ?? '').toString().isNotEmpty
+                    ? 'Update Published Flipbook'
+                    : 'Publish Flipbook',
+              ),
               subtitle: const Text(
                 'Public (open to all, no key) or Private (shareable link)',
               ),
@@ -1850,48 +2310,13 @@ class _AuthorScreenState extends State<AuthorScreen> {
   }
 
   Future<void> _openPublishDialog(Map<String, dynamic> targetBook) async {
-    final user = _user;
-    if (user == null) {
-      _message('Sign in to publish your book.');
-      return;
-    }
-
     final bookId = (targetBook['id'] ?? '').toString();
     final updated = await showDialog<Map<String, dynamic>>(
       context: context,
       barrierDismissible: false,
       builder: (_) => _PublishSimpleDialog(
         book: targetBook,
-        onPublish: (form) async {
-          final isPrivate = form.visibility == 'private';
-          final existingToken = (targetBook['share_token'] ?? '').toString();
-          final shareToken = isPrivate
-              ? (existingToken.isNotEmpty
-                  ? existingToken
-                  : _generateRandomToken(28))
-              : null;
-
-          final row = await _supabase
-              .from(_booksTable)
-              .update(<String, dynamic>{
-                'title': form.title,
-                'description': form.description,
-                'category': form.category,
-                'language': form.language,
-                'author_name': form.authorName,
-                'author_bio': form.authorBio,
-                'visibility': form.visibility,
-                'status': 'published',
-                'share_token': shareToken,
-                'published_at': DateTime.now().toUtc().toIso8601String(),
-              })
-              .eq('id', bookId)
-              .eq('owner_id', user.id)
-              .select()
-              .single();
-
-          return _normaliseBook(Map<String, dynamic>.from(row));
-        },
+        onPublish: (form) => _publishOrUpdateCloudflare(targetBook, form),
       ),
     );
 
@@ -1902,14 +2327,15 @@ class _AuthorScreenState extends State<AuthorScreen> {
       if (_book?['id'] == bookId) {
         _book = updated;
         _titleController.text = (updated['title'] ?? '').toString();
-        _authorController.text = (updated['author_name'] ?? '').toString();
+        _authorController.text = (updated['author'] ?? '').toString();
       }
     });
+    await _saveBook(updated);
+    unawaited(_fetchAnalyticsForBook(updated));
+    if (!mounted) return;
 
     final isPrivate = updated['visibility'] == 'private';
-    final shareUrl = isPrivate
-        ? _privateShareUrl((updated['share_token'] ?? '').toString())
-        : _publicBookUrl(bookId);
+    final shareUrl = _bookShareLink(updated);
 
     await showDialog<void>(
       context: context,
@@ -1921,35 +2347,6 @@ class _AuthorScreenState extends State<AuthorScreen> {
     );
   }
 
-  Future<void> _updateBookCloud(
-    Map<String, dynamic> book,
-    Map<String, dynamic> patch, {
-    String? successMessage,
-  }) async {
-    final user = _user;
-    if (user == null) return;
-    final bookId = (book['id'] ?? '').toString();
-    try {
-      final row = await _supabase
-          .from(_booksTable)
-          .update(patch)
-          .eq('id', bookId)
-          .eq('owner_id', user.id)
-          .select()
-          .single();
-      final normalised = _normaliseBook(Map<String, dynamic>.from(row));
-      if (!mounted) return;
-      setState(() {
-        final idx = _books.indexWhere((b) => b['id'] == bookId);
-        if (idx >= 0) _books[idx] = normalised;
-        if (_book?['id'] == bookId) _book = normalised;
-      });
-      if (successMessage != null) _message(successMessage);
-    } catch (_) {
-      _message('Could not update book on Supabase.');
-    }
-  }
-
   Future<void> _copyText(String label, String text) async {
     await Clipboard.setData(ClipboardData(text: text));
     _message('$label copied.');
@@ -1957,6 +2354,8 @@ class _AuthorScreenState extends State<AuthorScreen> {
 
   Future<void> _openManageSheet(Map<String, dynamic> target) async {
     final bookId = (target['id'] ?? '').toString();
+    bool sheetBusy = false;
+    unawaited(_fetchAnalyticsForBook(target));
 
     await showModalBottomSheet<void>(
       context: context,
@@ -1971,14 +2370,34 @@ class _AuthorScreenState extends State<AuthorScreen> {
           final status = (current['status'] ?? 'draft').toString();
           final isPublished = status == 'published';
           final isPrivate = current['visibility'] == 'private';
-          final shareToken = (current['share_token'] ?? '').toString();
-          final link = isPrivate
-              ? (shareToken.isNotEmpty ? _privateShareUrl(shareToken) : '')
-              : _publicBookUrl(bookId);
+          final cfBookId = (current['cfBookId'] ?? '').toString().trim();
+          final link = _bookShareLink(current);
+          final analytics = cfBookId.isNotEmpty
+              ? _analyticsByBookId[cfBookId]
+              : null;
 
-          Future<void> refresh(Map<String, dynamic> patch, String msg) async {
-            await _updateBookCloud(current, patch, successMessage: msg);
-            if (sheetCtx.mounted) setSheetState(() {});
+          Future<void> applyManagePatch({
+            required Map<String, dynamic> cloudPatch,
+            required Map<String, dynamic> localPatch,
+            required String msg,
+          }) async {
+            if (sheetBusy) return;
+            if (sheetCtx.mounted) setSheetState(() => sheetBusy = true);
+            try {
+              final next = Map<String, dynamic>.from(current)
+                ..addAll(localPatch);
+              if (cfBookId.isNotEmpty) {
+                final ok = await _patchCloudflareManage(next, cloudPatch);
+                if (!ok) return;
+              }
+              final saved = await _saveBook(next);
+              if (saved) {
+                _message(msg);
+                unawaited(_fetchAnalyticsForBook(next));
+              }
+            } finally {
+              if (sheetCtx.mounted) setSheetState(() => sheetBusy = false);
+            }
           }
 
           return SafeArea(
@@ -2005,11 +2424,61 @@ class _AuthorScreenState extends State<AuthorScreen> {
                     ],
                   ),
                   const SizedBox(height: 6),
-                  const Text(
-                    'Free now · Schema ready for paid mode later',
-                    style: TextStyle(fontSize: 11.5, color: _authorMuted),
+                  Text(
+                    cfBookId.isNotEmpty
+                        ? 'Synced on Supabase · Files on Cloudflare · Free now'
+                        : 'Draft saved on Supabase · Not published yet',
+                    style: const TextStyle(fontSize: 11.5, color: _authorMuted),
                   ),
-                  const SizedBox(height: 16),
+                  if (cfBookId.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: _authorBlack,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: _authorBorder),
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: _analyticsStat(
+                              'Viewers (IP)',
+                              '${analytics?.uniqueViewers ?? 0}',
+                            ),
+                          ),
+                          Expanded(
+                            child: _analyticsStat(
+                              'Opens',
+                              '${analytics?.totalViews ?? 0}',
+                            ),
+                          ),
+                          Expanded(
+                            child: _analyticsStat(
+                              'Pages Seen',
+                              '${analytics?.uniquePagesSeen ?? 0}',
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Refresh analytics',
+                            icon: const Icon(
+                              Icons.refresh,
+                              size: 18,
+                              color: _authorGold,
+                            ),
+                            onPressed: () async {
+                              await _fetchAnalyticsForBook(current);
+                              if (sheetCtx.mounted) setSheetState(() {});
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 14),
                   if (isPublished && link.isNotEmpty) ...[
                     Container(
                       padding: const EdgeInsets.fromLTRB(12, 10, 6, 10),
@@ -2064,86 +2533,109 @@ class _AuthorScreenState extends State<AuthorScreen> {
                     runSpacing: 8,
                     children: [
                       OutlinedButton.icon(
-                        onPressed: () {
-                          Navigator.pop(sheetCtx);
-                          unawaited(_openBook(current));
-                        },
+                        onPressed: sheetBusy
+                            ? null
+                            : () {
+                                Navigator.pop(sheetCtx);
+                                unawaited(_openBook(current));
+                              },
                         icon: const Icon(Icons.edit_outlined, size: 17),
                         label: const Text('Edit'),
                       ),
                       FilledButton.icon(
-                        onPressed: () {
-                          if (!isPublished) {
-                            Navigator.pop(sheetCtx);
-                            unawaited(_openPublishDialog(current));
-                          } else {
-                            unawaited(
-                              refresh(
-                                <String, dynamic>{'status': 'unpublished'},
-                                'Book unpublished.',
-                              ),
-                            );
-                          }
-                        },
+                        onPressed: sheetBusy
+                            ? null
+                            : () {
+                                if (!isPublished) {
+                                  Navigator.pop(sheetCtx);
+                                  unawaited(_openPublishDialog(current));
+                                } else {
+                                  unawaited(
+                                    applyManagePatch(
+                                      cloudPatch: <String, dynamic>{
+                                        'status': 'unpublished',
+                                      },
+                                      localPatch: <String, dynamic>{
+                                        'status': 'unpublished',
+                                      },
+                                      msg: 'Book unpublished.',
+                                    ),
+                                  );
+                                }
+                              },
                         icon: Icon(
                           isPublished
                               ? Icons.visibility_off_outlined
-                              : Icons.cloud_upload_outlined,
+                              : Icons.publish_outlined,
                           size: 17,
                         ),
                         label: Text(isPublished ? 'Unpublish' : 'Publish'),
                       ),
-                      OutlinedButton.icon(
-                        onPressed: () {
-                          final nextPrivate = !isPrivate;
-                          final patch = <String, dynamic>{
-                            'visibility': nextPrivate ? 'private' : 'public',
-                          };
-                          if (nextPrivate && shareToken.isEmpty) {
-                            patch['share_token'] = _generateRandomToken(28);
-                          }
-                          unawaited(
-                            refresh(
-                              patch,
-                              nextPrivate
-                                  ? 'Switched to private share link.'
-                                  : 'Switched to public (open to all).',
-                            ),
-                          );
-                        },
-                        icon: Icon(
-                          isPrivate
-                              ? Icons.public_outlined
-                              : Icons.link_outlined,
-                          size: 17,
-                        ),
-                        label: Text(
-                          isPrivate ? 'Make Public' : 'Make Private',
-                        ),
-                      ),
-                      if (isPrivate)
+                      if (cfBookId.isNotEmpty)
                         OutlinedButton.icon(
-                          onPressed: () async {
-                            final ok = await _confirm(
-                              'Regenerate share link?',
-                              'The old link will stop working immediately.',
-                            );
-                            if (!ok) return;
-                            await refresh(
-                              <String, dynamic>{
-                                'share_token': _generateRandomToken(28),
-                              },
-                              'New private share link ready.',
-                            );
-                          },
+                          onPressed: sheetBusy
+                              ? null
+                              : () {
+                                  final nextPrivate = !isPrivate;
+                                  unawaited(
+                                    applyManagePatch(
+                                      cloudPatch: <String, dynamic>{
+                                        'visibility': nextPrivate
+                                            ? 'private'
+                                            : 'public',
+                                      },
+                                      localPatch: <String, dynamic>{
+                                        'visibility': nextPrivate
+                                            ? 'private'
+                                            : 'public',
+                                      },
+                                      msg: nextPrivate
+                                          ? 'Switched to private share link.'
+                                          : 'Switched to public (open to all).',
+                                    ),
+                                  );
+                                },
+                          icon: Icon(
+                            isPrivate
+                                ? Icons.public_outlined
+                                : Icons.link_outlined,
+                            size: 17,
+                          ),
+                          label: Text(
+                            isPrivate ? 'Make Public' : 'Make Private',
+                          ),
+                        ),
+                      if (cfBookId.isNotEmpty && isPrivate)
+                        OutlinedButton.icon(
+                          onPressed: sheetBusy
+                              ? null
+                              : () async {
+                                  final ok = await _confirm(
+                                    'Regenerate share link?',
+                                    'The previous private link will stop working immediately.',
+                                  );
+                                  if (!ok) return;
+                                  await applyManagePatch(
+                                    cloudPatch: <String, dynamic>{
+                                      'visibility': 'private',
+                                      'regenerateShareToken': true,
+                                    },
+                                    localPatch: <String, dynamic>{
+                                      'visibility': 'private',
+                                    },
+                                    msg: 'New private share link ready.',
+                                  );
+                                },
                           icon: const Icon(Icons.refresh, size: 17),
                           label: const Text('New Private Link'),
                         ),
                       TextButton.icon(
-                        onPressed: () {
-                          Navigator.pop(sheetCtx);
-                          unawaited(_deleteBook(current));
-                        },
+                        onPressed: sheetBusy
+                            ? null
+                            : () {
+                                Navigator.pop(sheetCtx);
+                                unawaited(_deleteBook(current));
+                              },
                         icon: const Icon(
                           Icons.delete_outline,
                           color: Colors.redAccent,
@@ -2156,12 +2648,39 @@ class _AuthorScreenState extends State<AuthorScreen> {
                       ),
                     ],
                   ),
+                  if (sheetBusy) ...[
+                    const SizedBox(height: 12),
+                    const LinearProgressIndicator(
+                      color: _authorGold,
+                      backgroundColor: _authorBorder,
+                    ),
+                  ],
                 ],
               ),
             ),
           );
         },
       ),
+    );
+  }
+
+  Widget _analyticsStat(String label, String value) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          value,
+          style: const TextStyle(
+            fontSize: 16,
+            fontWeight: FontWeight.bold,
+            color: _authorGold,
+          ),
+        ),
+        Text(
+          label,
+          style: const TextStyle(fontSize: 10.5, color: _authorMuted),
+        ),
+      ],
     );
   }
 
@@ -2192,10 +2711,10 @@ class _AuthorScreenState extends State<AuthorScreen> {
     );
   }
 
-  Widget _buildSignInRequired() {
+  Widget _buildSignedOutNotice() {
     return Center(
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 420),
+        constraints: const BoxConstraints(maxWidth: 460),
         child: Container(
           margin: const EdgeInsets.all(24),
           padding: const EdgeInsets.all(28),
@@ -2207,23 +2726,30 @@ class _AuthorScreenState extends State<AuthorScreen> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Icon(Icons.cloud_outlined, size: 46, color: _authorGold),
+              const Icon(
+                Icons.auto_stories_outlined,
+                size: 48,
+                color: _authorGold,
+              ),
               const SizedBox(height: 14),
               const Text(
-                'Sign in to continue',
-                style: TextStyle(fontFamily: 'Georgia', fontSize: 20),
+                'Sign in required',
+                style: TextStyle(
+                  fontFamily: 'Georgia',
+                  fontSize: 22,
+                  fontWeight: FontWeight.bold,
+                ),
               ),
               const SizedBox(height: 8),
               const Text(
-                'Your books, themes, covers, and published links are synced directly to your Supabase cloud account.',
+                'Sign in with your Chithrika account first to open your cloud-synced Novel Desk.',
                 textAlign: TextAlign.center,
-                style: TextStyle(color: _authorMuted, fontSize: 13),
+                style: TextStyle(color: _authorMuted, height: 1.45),
               ),
               const SizedBox(height: 18),
-              FilledButton.icon(
-                onPressed: _loadBooks,
-                icon: const Icon(Icons.refresh),
-                label: const Text('Retry'),
+              FilledButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('Go Back'),
               ),
             ],
           ),
@@ -2233,195 +2759,178 @@ class _AuthorScreenState extends State<AuthorScreen> {
   }
 
   Widget _buildLibrary() {
-    if (_user == null) return _buildSignInRequired();
-
     final visibleBooks = _filteredBooks;
     return Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 1050),
-        child: ListView(
-          padding: const EdgeInsets.all(24),
-          children: [
-            Row(
-              children: [
-                const Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Novel Desk',
-                        style: TextStyle(
-                          fontFamily: 'Georgia',
-                          fontSize: 28,
-                          fontWeight: FontWeight.bold,
+        child: RefreshIndicator(
+          color: _authorGold,
+          onRefresh: _loadBooks,
+          child: ListView(
+            padding: const EdgeInsets.all(24),
+            children: [
+              Row(
+                children: [
+                  const Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Novel Desk',
+                          style: TextStyle(
+                            fontFamily: 'Georgia',
+                            fontSize: 28,
+                            fontWeight: FontWeight.bold,
+                          ),
                         ),
+                        SizedBox(height: 4),
+                        Text(
+                          'Write, preview in landscape, export PDF, or manage Public & Private books',
+                          style: TextStyle(color: _authorMuted, fontSize: 13),
+                        ),
+                      ],
+                    ),
+                  ),
+                  FilledButton.icon(
+                    onPressed: _createBook,
+                    icon: const Icon(Icons.add),
+                    label: const Text('New novel'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 18),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  ChoiceChip(
+                    label: Text('All (${_books.length})'),
+                    selected: _filter == _LibraryFilter.all,
+                    onSelected: (_) =>
+                        setState(() => _filter = _LibraryFilter.all),
+                  ),
+                  ChoiceChip(
+                    label: const Text('Drafts'),
+                    selected: _filter == _LibraryFilter.drafts,
+                    onSelected: (_) =>
+                        setState(() => _filter = _LibraryFilter.drafts),
+                  ),
+                  ChoiceChip(
+                    label: const Text('Public'),
+                    selected: _filter == _LibraryFilter.publicBooks,
+                    onSelected: (_) =>
+                        setState(() => _filter = _LibraryFilter.publicBooks),
+                  ),
+                  ChoiceChip(
+                    label: const Text('Private'),
+                    selected: _filter == _LibraryFilter.privateBooks,
+                    onSelected: (_) =>
+                        setState(() => _filter = _LibraryFilter.privateBooks),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 18),
+              if (visibleBooks.isEmpty)
+                Container(
+                  padding: const EdgeInsets.all(36),
+                  decoration: BoxDecoration(
+                    color: _authorSurface,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: _authorBorder),
+                  ),
+                  child: const Column(
+                    children: [
+                      Icon(
+                        Icons.auto_stories_outlined,
+                        size: 52,
+                        color: _authorGold,
+                      ),
+                      SizedBox(height: 14),
+                      Text(
+                        'No books in this view yet',
+                        style: TextStyle(fontFamily: 'Georgia', fontSize: 18),
                       ),
                       SizedBox(height: 4),
                       Text(
-                        'Write, preview in landscape, export PDF, or publish on Supabase cloud',
-                        style: TextStyle(color: _authorMuted, fontSize: 13),
+                        'Create a novel to start writing with a cover and end page.',
+                        style: TextStyle(color: _authorMuted),
                       ),
                     ],
                   ),
                 ),
-                FilledButton.icon(
-                  onPressed: _saving ? null : _createBook,
-                  icon: const Icon(Icons.add),
-                  label: const Text('New novel'),
-                ),
-              ],
-            ),
-            const SizedBox(height: 18),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                ChoiceChip(
-                  label: Text('All (${_books.length})'),
-                  selected: _filter == _LibraryFilter.all,
-                  onSelected: (_) =>
-                      setState(() => _filter = _LibraryFilter.all),
-                ),
-                ChoiceChip(
-                  label: const Text('Drafts'),
-                  selected: _filter == _LibraryFilter.drafts,
-                  onSelected: (_) =>
-                      setState(() => _filter = _LibraryFilter.drafts),
-                ),
-                ChoiceChip(
-                  label: const Text('Public'),
-                  selected: _filter == _LibraryFilter.publicBooks,
-                  onSelected: (_) =>
-                      setState(() => _filter = _LibraryFilter.publicBooks),
-                ),
-                ChoiceChip(
-                  label: const Text('Private'),
-                  selected: _filter == _LibraryFilter.privateBooks,
-                  onSelected: (_) =>
-                      setState(() => _filter = _LibraryFilter.privateBooks),
-                ),
-              ],
-            ),
-            const SizedBox(height: 18),
-            if (_loadError != null) ...[
-              Container(
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: Colors.red.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: Colors.redAccent.withValues(alpha: 0.5),
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        _loadError!,
-                        style: const TextStyle(fontSize: 13),
-                      ),
-                    ),
-                    TextButton(
-                      onPressed: _loadBooks,
-                      child: const Text('Retry'),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 16),
-            ],
-            if (visibleBooks.isEmpty)
-              Container(
-                padding: const EdgeInsets.all(36),
-                decoration: BoxDecoration(
-                  color: _authorSurface,
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: _authorBorder),
-                ),
-                child: const Column(
-                  children: [
-                    Icon(
-                      Icons.auto_stories_outlined,
-                      size: 52,
-                      color: _authorGold,
-                    ),
-                    SizedBox(height: 14),
-                    Text(
-                      'No books in this view yet',
-                      style: TextStyle(fontFamily: 'Georgia', fontSize: 18),
-                    ),
-                    SizedBox(height: 4),
-                    Text(
-                      'Create a novel to write, save to cloud, and publish smoothly.',
-                      style: TextStyle(color: _authorMuted),
-                    ),
-                  ],
-                ),
-              ),
-            ...visibleBooks.map((book) {
-              final chapters = _normaliseChapters(book['chapters']);
-              final theme = _PaperTheme.fromRaw(book['paper_theme']);
-              final status = (book['status'] ?? 'draft').toString();
-              final isPrivate = book['visibility'] == 'private';
-              final coverUrl = (book['cover_url'] ?? '').toString();
+              ...visibleBooks.map((book) {
+                final chapters = _normaliseChapters(book['chapters']);
+                final theme = _PaperTheme.fromRaw(book['paperTheme']);
+                final status = (book['status'] ?? 'draft').toString();
+                final isPrivate = book['visibility'] == 'private';
+                final coverBytes = _decodeImage(book['coverImage']);
+                final cfBookId = (book['cfBookId'] ?? '').toString();
+                final analytics = cfBookId.isNotEmpty
+                    ? _analyticsByBookId[cfBookId]
+                    : null;
+                final subtitleParts = <String>[
+                  '${chapters.length} chapters',
+                  theme.label,
+                  if (analytics != null)
+                    '${analytics.uniqueViewers} viewers · ${analytics.uniquePagesSeen}p seen'
+                  else if (cfBookId.isNotEmpty)
+                    'Cloudflare live'
+                  else
+                    'Cloud draft',
+                ];
 
-              return Card(
-                color: _authorSurface,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  side: const BorderSide(color: _authorBorder),
-                ),
-                child: ListTile(
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 10,
+                return Card(
+                  color: _authorSurface,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    side: const BorderSide(color: _authorBorder),
                   ),
-                  leading: coverUrl.isNotEmpty
-                      ? ClipRRect(
-                          borderRadius: BorderRadius.circular(6),
-                          child: Image.network(
-                            coverUrl,
-                            width: 42,
-                            height: 54,
-                            fit: BoxFit.cover,
-                            errorBuilder: (_, __, ___) => const CircleAvatar(
-                              backgroundColor: Color(0xFF2E261A),
-                              child: Icon(Icons.menu_book, color: _authorGold),
+                  child: ListTile(
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 10,
+                    ),
+                    leading: coverBytes != null
+                        ? ClipRRect(
+                            borderRadius: BorderRadius.circular(6),
+                            child: Image.memory(
+                              coverBytes,
+                              width: 42,
+                              height: 54,
+                              fit: BoxFit.cover,
+                            ),
+                          )
+                        : const CircleAvatar(
+                            backgroundColor: Color(0xFF2E261A),
+                            child: Icon(Icons.menu_book, color: _authorGold),
+                          ),
+                    title: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            (book['title'] ?? 'Untitled').toString(),
+                            style: const TextStyle(
+                              fontFamily: 'Georgia',
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
-                        )
-                      : const CircleAvatar(
-                          backgroundColor: Color(0xFF2E261A),
-                          child: Icon(Icons.menu_book, color: _authorGold),
                         ),
-                  title: Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          (book['title'] ?? 'Untitled').toString(),
-                          style: const TextStyle(
-                            fontFamily: 'Georgia',
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      _statusBadge(status, isPrivate),
-                    ],
+                        const SizedBox(width: 8),
+                        _statusBadge(status, isPrivate),
+                      ],
+                    ),
+                    subtitle: Text(subtitleParts.join(' · ')),
+                    onTap: () => _openBook(book),
+                    trailing: IconButton(
+                      tooltip: 'Manage book',
+                      icon: const Icon(Icons.tune, color: _authorGold),
+                      onPressed: () => _openManageSheet(book),
+                    ),
                   ),
-                  subtitle: Text(
-                    '${chapters.length} chapters · ${theme.label} · Synced to cloud',
-                  ),
-                  onTap: () => _openBook(book),
-                  trailing: IconButton(
-                    tooltip: 'Manage book',
-                    icon: const Icon(Icons.tune, color: _authorGold),
-                    onPressed: () => _openManageSheet(book),
-                  ),
-                ),
-              );
-            }),
-          ],
+                );
+              }),
+            ],
+          ),
         ),
       ),
     );
@@ -2632,12 +3141,12 @@ class _AuthorScreenState extends State<AuthorScreen> {
           ),
           IconButton(
             tooltip: 'Cover art',
-            onPressed: _uploadingAsset ? null : _pickCoverImage,
+            onPressed: _pickCoverImage,
             icon: const Icon(Icons.book_outlined),
           ),
           IconButton(
             tooltip: 'Insert chapter image',
-            onPressed: _uploadingAsset ? null : _insertImage,
+            onPressed: _insertImage,
             icon: const Icon(Icons.image_outlined),
           ),
           _themeSelector(),
@@ -2658,7 +3167,7 @@ class _AuthorScreenState extends State<AuthorScreen> {
             icon: const Icon(Icons.ios_share),
             label: const Text('Export'),
           ),
-          if (_saving || _uploadingAsset)
+          if (_saving)
             const SizedBox(
               width: 15,
               height: 15,
@@ -2667,18 +3176,13 @@ class _AuthorScreenState extends State<AuthorScreen> {
                 color: _authorGold,
               ),
             )
-          else if (_saveError)
-            TextButton(
-              onPressed: () => unawaited(_saveCurrentBook(showMessage: true)),
-              child: const Text(
-                'Retry sync',
-                style: TextStyle(color: Colors.orangeAccent, fontSize: 11),
-              ),
-            )
           else
-            const Text(
-              'Cloud saved',
-              style: TextStyle(color: _authorMuted, fontSize: 11),
+            Text(
+              _syncError ? 'Sync issue' : 'Saved',
+              style: TextStyle(
+                color: _syncError ? Colors.orangeAccent : _authorMuted,
+                fontSize: 11,
+              ),
             ),
         ],
       ),
@@ -2744,7 +3248,7 @@ class _AuthorScreenState extends State<AuthorScreen> {
 
   Widget _writingArea(List<dynamic> images) {
     final chapters = _chapters;
-    final coverUrl = (_book?['cover_url'] ?? '').toString();
+    final coverBytes = _decodeImage(_book?['coverImage']);
 
     return Center(
       child: ConstrainedBox(
@@ -2783,10 +3287,10 @@ class _AuthorScreenState extends State<AuthorScreen> {
                         ),
                       ),
                       TextButton.icon(
-                        onPressed: _uploadingAsset ? null : _pickCoverImage,
+                        onPressed: _pickCoverImage,
                         icon: const Icon(Icons.upload, size: 16),
                         label: Text(
-                          coverUrl.isEmpty ? 'Cover art' : 'Change art',
+                          coverBytes == null ? 'Cover art' : 'Change art',
                         ),
                       ),
                     ],
@@ -2889,7 +3393,7 @@ class _AuthorScreenState extends State<AuthorScreen> {
                 fontSize: 16.5,
                 height: 1.85,
                 fontWeight: _bold ? FontWeight.bold : FontWeight.normal,
-                fontStyle: _italic ? FontStyle.italic : FontStyle.normal,
+                fontStyle: _italic ? FontStyle.italic : FontWeight.normal,
                 color: const Color(0xFFECE7DF),
               ),
               decoration: const InputDecoration(
@@ -2911,18 +3415,17 @@ class _AuthorScreenState extends State<AuthorScreen> {
                 spacing: 12,
                 runSpacing: 12,
                 children: List.generate(images.length, (idx) {
-                  final img = images[idx];
-                  if (img is! Map) return const SizedBox.shrink();
-                  final url = (img['url'] ?? '').toString();
-                  if (url.isEmpty) return const SizedBox.shrink();
+                  final bytes = _decodeImage(images[idx]);
+                  if (bytes == null) return const SizedBox.shrink();
                   return Stack(
                     children: [
                       ClipRRect(
                         borderRadius: BorderRadius.circular(9),
-                        child: SizedBox(
+                        child: Image.memory(
+                          bytes,
                           width: 150,
                           height: 120,
-                          child: _renderSheetImage(url),
+                          fit: BoxFit.cover,
                         ),
                       ),
                       Positioned(
@@ -2971,6 +3474,8 @@ class _AuthorScreenState extends State<AuthorScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final signedIn = _supabase != null && _currentUser != null;
+
     return Scaffold(
       backgroundColor: _authorBlack,
       appBar: _book == null
@@ -2988,18 +3493,14 @@ class _AuthorScreenState extends State<AuthorScreen> {
             ? const Center(
                 child: CircularProgressIndicator(color: _authorGold),
               )
-            : _book == null
-                ? _buildLibrary()
-                : _buildEditor(),
+            : !signedIn
+                ? _buildSignedOutNotice()
+                : _book == null
+                    ? _buildLibrary()
+                    : _buildEditor(),
       ),
     );
   }
-}
-
-class _DetectedImage {
-  const _DetectedImage({required this.mime, required this.ext});
-  final String mime;
-  final String ext;
 }
 
 class _NewBookDraft {
@@ -3015,7 +3516,9 @@ class _NewBookDraft {
 }
 
 class _NewBookDialog extends StatefulWidget {
-  const _NewBookDialog();
+  const _NewBookDialog({this.defaultAuthor = ''});
+
+  final String defaultAuthor;
 
   @override
   State<_NewBookDialog> createState() => _NewBookDialogState();
@@ -3024,7 +3527,13 @@ class _NewBookDialog extends StatefulWidget {
 class _NewBookDialogState extends State<_NewBookDialog> {
   final _title = TextEditingController();
   final _subtitle = TextEditingController();
-  final _author = TextEditingController();
+  late final TextEditingController _author;
+
+  @override
+  void initState() {
+    super.initState();
+    _author = TextEditingController(text: widget.defaultAuthor);
+  }
 
   @override
   void dispose() {
@@ -3128,7 +3637,7 @@ class _PublishSimpleDialogState extends State<_PublishSimpleDialog> {
   late String _visibility;
 
   bool _submitting = false;
-  String? _error;
+  String? _errorText;
 
   @override
   void initState() {
@@ -3139,10 +3648,10 @@ class _PublishSimpleDialogState extends State<_PublishSimpleDialog> {
       text: (widget.book['description'] ?? '').toString(),
     );
     _authorCtrl = TextEditingController(
-      text: (widget.book['author_name'] ?? '').toString(),
+      text: (widget.book['author'] ?? '').toString(),
     );
     _bioCtrl = TextEditingController(
-      text: (widget.book['author_bio'] ?? '').toString(),
+      text: (widget.book['authorBio'] ?? '').toString(),
     );
     _category = _bookCategories.contains(widget.book['category'])
         ? widget.book['category'].toString()
@@ -3169,9 +3678,8 @@ class _PublishSimpleDialogState extends State<_PublishSimpleDialog> {
 
     setState(() {
       _submitting = true;
-      _error = null;
+      _errorText = null;
     });
-
     try {
       final result = await widget.onPublish(
         _PublishFormValue(
@@ -3186,11 +3694,13 @@ class _PublishSimpleDialogState extends State<_PublishSimpleDialog> {
       );
       if (!mounted) return;
       Navigator.pop(context, result);
-    } catch (_) {
+    } catch (err) {
       if (!mounted) return;
       setState(() {
         _submitting = false;
-        _error = 'Could not publish right now. Please check your connection.';
+        _errorText = err is StateError
+            ? err.message
+            : 'Publishing failed. Please try again.';
       });
     }
   }
@@ -3216,24 +3726,6 @@ class _PublishSimpleDialogState extends State<_PublishSimpleDialog> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (_error != null) ...[
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(10),
-                      margin: const EdgeInsets.only(bottom: 12),
-                      decoration: BoxDecoration(
-                        color: Colors.red.withValues(alpha: 0.14),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(
-                          color: Colors.redAccent.withValues(alpha: 0.55),
-                        ),
-                      ),
-                      child: Text(
-                        _error!,
-                        style: const TextStyle(fontSize: 12.5),
-                      ),
-                    ),
-                  ],
                   const Text(
                     'Who can read this?',
                     style: TextStyle(fontSize: 12, color: _authorMuted),
@@ -3263,8 +3755,8 @@ class _PublishSimpleDialogState extends State<_PublishSimpleDialog> {
                   const SizedBox(height: 6),
                   Text(
                     isPrivate
-                        ? 'You will get a private link you can share with selected readers. You can regenerate it anytime.'
-                        : 'No key needed. Anyone can open and read your book smoothly.',
+                        ? 'Uploads to Cloudflare with a private shareable link — anyone with that link can read smoothly with no key required.'
+                        : 'Publishes live to Cloudflare with no key required for readers.',
                     style: const TextStyle(fontSize: 11.5, color: _authorMuted),
                   ),
                   const SizedBox(height: 14),
@@ -3295,7 +3787,7 @@ class _PublishSimpleDialogState extends State<_PublishSimpleDialog> {
                     children: [
                       Expanded(
                         child: DropdownButtonFormField<String>(
-                          value: _category,
+                          initialValue: _category,
                           isExpanded: true,
                           dropdownColor: _authorSurface,
                           decoration: const InputDecoration(
@@ -3323,7 +3815,7 @@ class _PublishSimpleDialogState extends State<_PublishSimpleDialog> {
                       const SizedBox(width: 10),
                       Expanded(
                         child: DropdownButtonFormField<String>(
-                          value: _language,
+                          initialValue: _language,
                           isExpanded: true,
                           dropdownColor: _authorSurface,
                           decoration: const InputDecoration(
@@ -3358,8 +3850,8 @@ class _PublishSimpleDialogState extends State<_PublishSimpleDialog> {
                       labelText: 'Author name *',
                       border: OutlineInputBorder(),
                     ),
-                    validator: (v) => (v ?? '').trim().isEmpty
-                        ? 'Enter your author name.'
+                    validator: (v) => (v ?? '').trim().length < 2
+                        ? 'Enter your author name (at least 2 characters).'
                         : null,
                   ),
                   const SizedBox(height: 10),
@@ -3372,6 +3864,16 @@ class _PublishSimpleDialogState extends State<_PublishSimpleDialog> {
                       border: OutlineInputBorder(),
                     ),
                   ),
+                  if (_errorText != null) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      _errorText!,
+                      style: const TextStyle(
+                        color: Colors.redAccent,
+                        fontSize: 12.5,
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -3386,12 +3888,12 @@ class _PublishSimpleDialogState extends State<_PublishSimpleDialog> {
             onPressed: _submitting ? null : _submit,
             icon: _submitting
                 ? const SizedBox(
-                    width: 14,
-                    height: 14,
+                    width: 16,
+                    height: 16,
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
-                : const Icon(Icons.cloud_done_outlined, size: 18),
-            label: Text(_submitting ? 'Publishing…' : 'Publish Now'),
+                : const Icon(Icons.publish_outlined, size: 18),
+            label: Text(_submitting ? 'Publishing...' : 'Save & Publish'),
           ),
         ],
       ),
@@ -3422,7 +3924,7 @@ class _PublishedLinkDialog extends StatelessWidget {
           ),
           const SizedBox(width: 8),
           Text(
-            isPrivate ? 'Private Link Ready' : 'Published Publicly',
+            isPrivate ? 'Private Link Ready' : 'Published Live',
             style: const TextStyle(fontFamily: 'Georgia', color: _authorGold),
           ),
         ],
@@ -3435,8 +3937,8 @@ class _PublishedLinkDialog extends StatelessWidget {
           children: [
             Text(
               isPrivate
-                  ? '"$title" is private. Share this link with anyone you want to let read it.'
-                  : '"$title" is live for everyone to open and read smoothly — no key required.',
+                  ? '"$title" is live as private. Share this link with anyone you want to read it — no key needed.'
+                  : '"$title" is live and open to everyone with no key required.',
               style: const TextStyle(fontSize: 13.5, height: 1.4),
             ),
             const SizedBox(height: 14),
@@ -3581,21 +4083,21 @@ class _FlipSheetData {
     this.body = '',
     this.caption = '',
     this.pageNumber,
-    this.imageUrl,
+    this.image,
   });
 
   factory _FlipSheetData.cover({
     required String title,
     required String subtitle,
     required String author,
-    String? imageUrl,
+    Uint8List? image,
   }) =>
       _FlipSheetData._(
         kind: _FlipKind.cover,
         title: title,
         subtitle: subtitle,
         author: author,
-        imageUrl: imageUrl,
+        image: image,
       );
 
   factory _FlipSheetData.chapter({
@@ -3612,13 +4114,13 @@ class _FlipSheetData {
 
   factory _FlipSheetData.illustration({
     required String caption,
-    required String imageUrl,
+    required Uint8List image,
     required int pageNumber,
   }) =>
       _FlipSheetData._(
         kind: _FlipKind.illustration,
         caption: caption,
-        imageUrl: imageUrl,
+        image: image,
         pageNumber: pageNumber,
       );
 
@@ -3638,5 +4140,5 @@ class _FlipSheetData {
   final String title, subtitle, author, body, caption;
   final String? chapterTitle;
   final int? pageNumber;
-  final String? imageUrl;
+  final Uint8List? image;
 }

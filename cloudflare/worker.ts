@@ -54,9 +54,16 @@ export interface Env {
   MAX_PACKAGE_BYTES?: string;
   MAX_COVER_BYTES?: string;
   STORAGE_QUOTA_BYTES?: string;
+  ANALYTICS_SALT?: string;
 }
 
 const DEFAULT_PUBLIC_ORIGIN = 'https://chithrika.netlify.app';
+const SAFE_PAPER_TONES = new Set(['obsidian', 'warm-ink', 'parchment', 'ivory', 'coffee']);
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const AUTHOR_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const SHARE_TOKEN_PATTERN = /^[a-zA-Z0-9_-]{16,80}$/;
+
+let extensionTablesReady = false;
 const DEFAULT_MAX_PACKAGE_BYTES = 52_428_800; // 50 MB
 const DEFAULT_MAX_COVER_BYTES = 5_242_880; // 5 MB
 const DEFAULT_STORAGE_QUOTA_BYTES = 10_737_418_240; // 10 GB
@@ -421,6 +428,351 @@ function parseCoverDataUrl(raw: unknown, maxBytes: number) {
   return { bytes, mime, ext };
 }
 
+async function ensureExtensionTables(env: Env): Promise<void> {
+  if (extensionTablesReady) return;
+  const statements = [
+    `CREATE TABLE IF NOT EXISTS author_accounts (
+      id TEXT PRIMARY KEY,
+      email TEXT NOT NULL UNIQUE,
+      display_name TEXT NOT NULL,
+      bio TEXT,
+      password_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS author_sessions (
+      token_hash TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      expires_at INTEGER NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS book_extra (
+      book_id TEXT PRIMARY KEY,
+      owner_id TEXT,
+      is_private INTEGER NOT NULL DEFAULT 0,
+      share_token TEXT UNIQUE,
+      content_format TEXT NOT NULL DEFAULT 'plain-json',
+      paper_theme TEXT NOT NULL DEFAULT 'ivory',
+      subtitle TEXT NOT NULL DEFAULT '',
+      end_note TEXT NOT NULL DEFAULT 'THE END',
+      pricing_mode TEXT NOT NULL DEFAULT 'free',
+      price_cents INTEGER NOT NULL DEFAULT 0,
+      currency TEXT NOT NULL DEFAULT 'INR',
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS book_viewers (
+      book_id TEXT NOT NULL,
+      ip_hash TEXT NOT NULL,
+      view_count INTEGER NOT NULL DEFAULT 1,
+      first_viewed_at TEXT NOT NULL,
+      last_viewed_at TEXT NOT NULL,
+      PRIMARY KEY (book_id, ip_hash)
+    )`,
+    `CREATE TABLE IF NOT EXISTS book_page_views (
+      book_id TEXT NOT NULL,
+      ip_hash TEXT NOT NULL,
+      page_index INTEGER NOT NULL,
+      view_count INTEGER NOT NULL DEFAULT 1,
+      last_viewed_at TEXT NOT NULL,
+      PRIMARY KEY (book_id, ip_hash, page_index)
+    )`,
+  ];
+  for (const sql of statements) {
+    await env.DB.prepare(sql).run();
+  }
+  extensionTablesReady = true;
+}
+
+interface BookExtraRow {
+  book_id: string;
+  owner_id: string | null;
+  is_private: number;
+  share_token: string | null;
+  content_format: string;
+  paper_theme: string;
+  subtitle: string;
+  end_note: string;
+  pricing_mode: string;
+  price_cents: number;
+  currency: string;
+  updated_at: string;
+}
+
+interface AuthorAccountRow {
+  id: string;
+  email: string;
+  display_name: string;
+  bio: string | null;
+  password_hash: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface BookAnalytics {
+  bookId: string;
+  uniqueViewers: number;
+  totalViews: number;
+  totalPagesViewed: number;
+  uniquePagesSeen: number;
+  avgPagesPerViewer: number;
+  lastViewedAt: string | null;
+}
+
+async function hashViewerIp(bookId: string, ip: string, env: Env): Promise<string> {
+  const salt = env.ANALYTICS_SALT || 'chithrika-viewer-salt-v1';
+  const bytes = new TextEncoder().encode(`${bookId}|${ip || 'unknown'}|${salt}`);
+  return sha256Hex(bytes);
+}
+
+async function getBookExtra(env: Env, bookId: string): Promise<BookExtraRow | null> {
+  return env.DB.prepare('SELECT * FROM book_extra WHERE book_id = ?')
+    .bind(bookId)
+    .first<BookExtraRow>();
+}
+
+async function getBookAnalytics(env: Env, bookId: string): Promise<BookAnalytics> {
+  const viewerRow = await env.DB.prepare(
+    'SELECT COUNT(*) AS unique_viewers, COALESCE(SUM(view_count), 0) AS total_views, MAX(last_viewed_at) AS last_viewed_at FROM book_viewers WHERE book_id = ?'
+  )
+    .bind(bookId)
+    .first<{ unique_viewers: number; total_views: number; last_viewed_at: string | null }>();
+  const pageRow = await env.DB.prepare(
+    'SELECT COUNT(*) AS unique_pages_seen, COALESCE(SUM(view_count), 0) AS total_pages_viewed FROM book_page_views WHERE book_id = ?'
+  )
+    .bind(bookId)
+    .first<{ unique_pages_seen: number; total_pages_viewed: number }>();
+
+  const uniqueViewers = Number(viewerRow?.unique_viewers || 0);
+  const totalViews = Number(viewerRow?.total_views || 0);
+  const uniquePagesSeen = Number(pageRow?.unique_pages_seen || 0);
+  const totalPagesViewed = Number(pageRow?.total_pages_viewed || 0);
+  const avgPagesPerViewer =
+    uniqueViewers > 0 ? Number((uniquePagesSeen / uniqueViewers).toFixed(1)) : 0;
+
+  return {
+    bookId,
+    uniqueViewers,
+    totalViews,
+    totalPagesViewed,
+    uniquePagesSeen,
+    avgPagesPerViewer,
+    lastViewedAt: viewerRow?.last_viewed_at || null,
+  };
+}
+
+async function getAuthenticatedAuthor(
+  request: Request,
+  env: Env
+): Promise<AuthorAccountRow | null> {
+  const token = extractBearer(request);
+  if (!token || !token.startsWith('aut_')) return null;
+  const tokenHash = await sha256Hex(new TextEncoder().encode(token));
+  const session = await env.DB.prepare(
+    'SELECT account_id, expires_at FROM author_sessions WHERE token_hash = ?'
+  )
+    .bind(tokenHash)
+    .first<{ account_id: string; expires_at: number }>();
+  if (!session) return null;
+  if (Date.now() > Number(session.expires_at)) {
+    await env.DB.prepare('DELETE FROM author_sessions WHERE token_hash = ?').bind(tokenHash).run();
+    return null;
+  }
+  return env.DB.prepare('SELECT * FROM author_accounts WHERE id = ?')
+    .bind(session.account_id)
+    .first<AuthorAccountRow>();
+}
+
+function normalizePaperTone(raw: unknown): string {
+  const val = cleanText(raw, 24).toLowerCase();
+  return SAFE_PAPER_TONES.has(val) ? val : 'ivory';
+}
+
+function sanitizeSimpleContent(
+  raw: unknown,
+  meta: { title: string; subtitle: string; authorName: string; language: string; category: string; endNote: string; paperTone: string }
+) {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const rawChapters = Array.isArray(obj.chapters) ? obj.chapters : [];
+  const rawPages = Array.isArray(obj.pages) ? obj.pages : [];
+
+  const chapters: Array<{ id: string; title: string; startPageIndex: number }> = [];
+  const pages: Array<{
+    id: string;
+    chapterTitle?: string;
+    heading?: string;
+    body: string;
+    imageDataUrl?: string;
+    imageCaption?: string;
+    order: number;
+  }> = [];
+
+  if (rawPages.length > 0) {
+    for (let i = 0; i < Math.min(rawPages.length, 2000); i += 1) {
+      const p = rawPages[i] as Record<string, unknown>;
+      if (!p || typeof p !== 'object') continue;
+      const img =
+        typeof p.imageDataUrl === 'string' &&
+        /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(p.imageDataUrl)
+          ? p.imageDataUrl
+          : undefined;
+      pages.push({
+        id: cleanText(p.id, 40) || `p_${i + 1}`,
+        chapterTitle: cleanText(p.chapterTitle, 140) || undefined,
+        heading: cleanText(p.heading, 160) || undefined,
+        body: typeof p.body === 'string' ? p.body.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').slice(0, 12000) : '',
+        imageDataUrl: img,
+        imageCaption: cleanText(p.imageCaption, 180) || undefined,
+        order: i,
+      });
+    }
+    for (let i = 0; i < Math.min(rawChapters.length, 300); i += 1) {
+      const c = rawChapters[i] as Record<string, unknown>;
+      if (!c || typeof c !== 'object') continue;
+      chapters.push({
+        id: cleanText(c.id, 40) || `ch_${i + 1}`,
+        title: cleanText(c.title, 140) || `Chapter ${i + 1}`,
+        startPageIndex: Math.max(0, Math.min(Math.max(0, pages.length - 1), Math.floor(Number(c.startPageIndex) || 0))),
+      });
+    }
+  } else if (rawChapters.length > 0) {
+    let order = 0;
+    for (let i = 0; i < Math.min(rawChapters.length, 300); i += 1) {
+      const c = rawChapters[i] as Record<string, unknown>;
+      if (!c || typeof c !== 'object') continue;
+      const chTitle = cleanText(c.title, 140) || `Chapter ${i + 1}`;
+      chapters.push({
+        id: cleanText(c.id, 40) || `ch_${i + 1}`,
+        title: chTitle,
+        startPageIndex: order,
+      });
+      const bodyRaw = typeof c.body === 'string' ? c.body.trim() : '';
+      const words = bodyRaw ? bodyRaw.split(/\s+/) : [];
+      const chunks: string[] = [];
+      let current = '';
+      for (const w of words) {
+        if (current.length + w.length + 1 > 1550 && current) {
+          chunks.push(current);
+          current = w;
+        } else {
+          current = current ? `${current} ${w}` : w;
+        }
+      }
+      if (current) chunks.push(current);
+      if (chunks.length === 0) chunks.push('');
+      for (let k = 0; k < chunks.length && order < 2000; k += 1) {
+        pages.push({
+          id: `p_${order + 1}`,
+          chapterTitle: k === 0 ? chTitle : undefined,
+          body: chunks[k],
+          order,
+        });
+        order += 1;
+      }
+      const imgs = Array.isArray(c.images) ? c.images : [];
+      for (let j = 0; j < Math.min(imgs.length, 30) && order < 2000; j += 1) {
+        const im = imgs[j] as Record<string, unknown>;
+        const dataUrl =
+          im && typeof im.dataUrl === 'string' && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(im.dataUrl)
+            ? im.dataUrl
+            : '';
+        if (!dataUrl) continue;
+        pages.push({
+          id: `p_${order + 1}`,
+          chapterTitle: chTitle,
+          body: '',
+          imageDataUrl: dataUrl,
+          imageCaption: cleanText(im.name, 160) || chTitle,
+          order,
+        });
+        order += 1;
+      }
+    }
+    if (meta.endNote && order < 2000) {
+      pages.push({
+        id: `p_${order + 1}`,
+        heading: meta.endNote,
+        body: meta.title,
+        order,
+      });
+    }
+  }
+
+  if (pages.length === 0) {
+    pages.push({ id: 'p_1', heading: meta.title, body: '', order: 0 });
+  }
+
+  const rawSettings = (obj.settings && typeof obj.settings === 'object' ? obj.settings : {}) as Record<string, unknown>;
+  const settings = {
+    layout: rawSettings.layout === 'single' ? 'single' : 'spread',
+    paperTone: normalizePaperTone(rawSettings.paperTone || meta.paperTone),
+    aspectRatio:
+      rawSettings.aspectRatio === '4:5' || rawSettings.aspectRatio === '2:3' || rawSettings.aspectRatio === '16:10'
+        ? rawSettings.aspectRatio
+        : '3:4',
+    direction: rawSettings.direction === 'rtl' ? 'rtl' : 'ltr',
+    showPageNumbers: rawSettings.showPageNumbers !== false,
+  };
+
+  return {
+    payload: {
+      format: 'chithrika-flipbook-payload',
+      schemaVersion: 1,
+      title: meta.title,
+      subtitle: meta.subtitle || undefined,
+      authorName: meta.authorName,
+      language: meta.language,
+      category: meta.category,
+      endNote: meta.endNote || undefined,
+      chapters,
+      pages,
+      settings,
+      createdAt: new Date().toISOString(),
+    },
+    pageCount: pages.length,
+    chapterCount: chapters.length,
+    settings,
+    editableChapters: Array.isArray(obj.editableChapters)
+      ? obj.editableChapters
+      : rawChapters.map((ch, idx) => {
+          const c = (ch && typeof ch === 'object' ? ch : {}) as Record<string, unknown>;
+          return {
+            id: cleanText(c.id, 40) || `ch_${idx + 1}`,
+            title: cleanText(c.title, 140) || `Chapter ${idx + 1}`,
+            body: typeof c.body === 'string' ? c.body : '',
+            images: Array.isArray(c.images) ? c.images : [],
+          };
+        }),
+  };
+}
+
+function enrichBook(row: BookRow, extra?: BookExtraRow | null, analytics?: BookAnalytics) {
+  const pub = toPublicBook(row);
+  const paperTheme = normalizePaperTone(extra?.paper_theme || pub.settings.paperTone);
+  return {
+    ...pub,
+    subtitle: extra?.subtitle || undefined,
+    endNote: extra?.end_note || undefined,
+    paperTheme,
+    contentFormat: (extra?.content_format === 'cpbk-v1' ? 'cpbk-v1' : 'plain-json') as 'plain-json' | 'cpbk-v1',
+    pricingMode: (extra?.pricing_mode === 'paid' ? 'paid' : 'free') as 'free' | 'paid',
+    priceCents: Number(extra?.price_cents || 0),
+    currency: extra?.currency || 'INR',
+    settings: {
+      ...pub.settings,
+      paperTone: paperTheme,
+    },
+    ...(analytics ? { analytics } : {}),
+  };
+}
+
+function buildShareUrl(env: Env, bookId: string, isPrivate: boolean, shareToken: string | null): string {
+  const base = normalizeOrigin(env.PUBLIC_ORIGIN || DEFAULT_PUBLIC_ORIGIN);
+  if (isPrivate && shareToken) {
+    return `${base}/read/private?token=${encodeURIComponent(shareToken)}`;
+  }
+  return `${base}/read/${encodeURIComponent(bookId)}`;
+}
+
 async function sanitizeEnvelope(raw: unknown, maxBytes: number) {
   if (!raw || typeof raw !== 'object') return null;
   const env = raw as Record<string, unknown>;
@@ -454,10 +806,7 @@ async function sanitizeEnvelope(raw: unknown, maxBytes: number) {
     : {}) as Record<string, unknown>;
   const settings = {
     layout: rawSettings.layout === 'single' ? 'single' : 'spread',
-    paperTone:
-      rawSettings.paperTone === 'warm-ink' || rawSettings.paperTone === 'parchment'
-        ? rawSettings.paperTone
-        : 'obsidian',
+    paperTone: normalizePaperTone(rawSettings.paperTone),
     aspectRatio:
       rawSettings.aspectRatio === '4:5' ||
       rawSettings.aspectRatio === '2:3' ||
@@ -625,6 +974,390 @@ export default {
         );
       }
 
+      // Ensure non-destructive extension tables exist on first call
+      await ensureExtensionTables(env);
+
+      // POST /api/publish/auth/register — create author account for Novel Desk
+      if (request.method === 'POST' && pathname === '/api/publish/auth/register') {
+        if (!checkRateLimit('auth-register', ip, 12, 10 * 60_000)) {
+          return jsonResponse({ error: 'Too many signup attempts. Wait a moment.' }, 429, cors);
+        }
+        const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+        const email = cleanText(body.email, 160).toLowerCase();
+        const displayName = cleanText(body.displayName, 80);
+        const bio = cleanText(body.bio, 400);
+        const password = typeof body.password === 'string' ? body.password : '';
+        if (!EMAIL_PATTERN.test(email) || displayName.length < 2 || password.length < 6) {
+          return jsonResponse(
+            { error: 'Enter a valid email, name (2+ chars), and password (6+ chars).' },
+            400,
+            cors
+          );
+        }
+        const existing = await env.DB.prepare('SELECT id FROM author_accounts WHERE email = ?')
+          .bind(email)
+          .first<{ id: string }>();
+        if (existing) {
+          return jsonResponse({ error: 'An account with this email already exists.' }, 409, cors);
+        }
+        const accountId = `acc_${bytesToHex(crypto.getRandomValues(new Uint8Array(6)))}`;
+        const now = new Date().toISOString();
+        const passwordHash = await hashSecret(password);
+        await env.DB.prepare(
+          'INSERT INTO author_accounts (id, email, display_name, bio, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+        )
+          .bind(accountId, email, displayName, bio || null, passwordHash, now, now)
+          .run();
+
+        const sessionToken = randomToken('aut', 32);
+        const tokenHash = await sha256Hex(new TextEncoder().encode(sessionToken));
+        await env.DB.prepare(
+          'INSERT INTO author_sessions (token_hash, account_id, expires_at) VALUES (?, ?, ?)'
+        )
+          .bind(tokenHash, accountId, Date.now() + AUTHOR_SESSION_TTL_MS)
+          .run();
+
+        return jsonResponse(
+          {
+            token: sessionToken,
+            account: { id: accountId, email, displayName, bio: bio || undefined },
+          },
+          201,
+          cors
+        );
+      }
+
+      // POST /api/publish/auth/login — sign into Novel Desk
+      if (request.method === 'POST' && pathname === '/api/publish/auth/login') {
+        if (!checkRateLimit('auth-login', ip, 20, 5 * 60_000)) {
+          return jsonResponse({ error: 'Too many login attempts. Wait a moment.' }, 429, cors);
+        }
+        const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+        const email = cleanText(body.email, 160).toLowerCase();
+        const password = typeof body.password === 'string' ? body.password : '';
+        if (!EMAIL_PATTERN.test(email) || !password) {
+          return jsonResponse({ error: 'Email and password are required.' }, 400, cors);
+        }
+        const account = await env.DB.prepare('SELECT * FROM author_accounts WHERE email = ?')
+          .bind(email)
+          .first<AuthorAccountRow>();
+        if (!account || !(await verifySecret(password, account.password_hash))) {
+          return jsonResponse({ error: 'Invalid email or password.' }, 401, cors);
+        }
+        const sessionToken = randomToken('aut', 32);
+        const tokenHash = await sha256Hex(new TextEncoder().encode(sessionToken));
+        await env.DB.prepare(
+          'INSERT INTO author_sessions (token_hash, account_id, expires_at) VALUES (?, ?, ?)'
+        )
+          .bind(tokenHash, account.id, Date.now() + AUTHOR_SESSION_TTL_MS)
+          .run();
+
+        return jsonResponse(
+          {
+            token: sessionToken,
+            account: {
+              id: account.id,
+              email: account.email,
+              displayName: account.display_name,
+              bio: account.bio || undefined,
+            },
+          },
+          200,
+          cors
+        );
+      }
+
+      // POST /api/publish/auth/logout
+      if (request.method === 'POST' && pathname === '/api/publish/auth/logout') {
+        const token = extractBearer(request);
+        if (token && token.startsWith('aut_')) {
+          const tokenHash = await sha256Hex(new TextEncoder().encode(token));
+          await env.DB.prepare('DELETE FROM author_sessions WHERE token_hash = ?').bind(tokenHash).run();
+        }
+        return jsonResponse({ loggedOut: true }, 200, cors);
+      }
+
+      // GET /api/publish/auth/me
+      if (request.method === 'GET' && pathname === '/api/publish/auth/me') {
+        const account = await getAuthenticatedAuthor(request, env);
+        if (!account) return jsonResponse({ error: 'Sign in required.' }, 401, cors);
+        return jsonResponse(
+          {
+            account: {
+              id: account.id,
+              email: account.email,
+              displayName: account.display_name,
+              bio: account.bio || undefined,
+            },
+          },
+          200,
+          cors
+        );
+      }
+
+      // GET /api/publish/private/:token — direct smooth private link reader (NO decrypt key!)
+      const privateMatch = pathname.match(/^\/api\/publish\/private\/([^/]+)$/);
+      if (request.method === 'GET' && privateMatch) {
+        if (!checkRateLimit('private-read', ip, 90, 60_000)) {
+          return jsonResponse({ error: 'Too many requests.' }, 429, cors);
+        }
+        const shareToken = cleanText(decodeURIComponent(privateMatch[1]), 96);
+        if (!SHARE_TOKEN_PATTERN.test(shareToken)) {
+          return jsonResponse({ error: 'Invalid private share link.' }, 400, cors);
+        }
+        const extra = await env.DB.prepare('SELECT * FROM book_extra WHERE share_token = ?')
+          .bind(shareToken)
+          .first<BookExtraRow>();
+        if (!extra || Number(extra.is_private) !== 1) {
+          return jsonResponse({ error: 'This private link is invalid or has been revoked.' }, 404, cors);
+        }
+        const row = await env.DB.prepare('SELECT * FROM books WHERE id = ?')
+          .bind(extra.book_id)
+          .first<BookRow>();
+        if (!row || row.status !== 'published' || (row.moderation_status && row.moderation_status !== 'approved')) {
+          return jsonResponse({ error: 'This book is currently unavailable.' }, 403, cors);
+        }
+        const obj = await env.BOOKS.get(row.package_key);
+        if (!obj) return jsonResponse({ error: 'Book content is unavailable.' }, 404, cors);
+        const contentRaw = JSON.parse(await obj.text());
+        const analytics = await getBookAnalytics(env, row.id);
+        return new Response(
+          JSON.stringify({
+            book: enrichBook(row, extra, analytics),
+            content: extra.content_format === 'cpbk-v1' ? null : contentRaw,
+            envelope: extra.content_format === 'cpbk-v1' ? contentRaw : null,
+            analytics,
+          }),
+          {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': 'private, no-store',
+              'X-Robots-Tag': 'noindex, noarchive',
+              ...cors,
+            },
+          }
+        );
+      }
+
+      // GET /api/publish/my-books — owner Novel Desk list with live analytics
+      if (request.method === 'GET' && pathname === '/api/publish/my-books') {
+        const account = await getAuthenticatedAuthor(request, env);
+        if (!account) return jsonResponse({ error: 'Author sign-in required.' }, 401, cors);
+
+        const extrasRes = await env.DB.prepare(
+          'SELECT * FROM book_extra WHERE owner_id = ? ORDER BY updated_at DESC'
+        )
+          .bind(account.id)
+          .all<BookExtraRow>();
+        const extras = extrasRes.results || [];
+        const books = [];
+        for (const extra of extras) {
+          const row = await env.DB.prepare('SELECT * FROM books WHERE id = ?')
+            .bind(extra.book_id)
+            .first<BookRow>();
+          if (!row) continue;
+          const analytics = await getBookAnalytics(env, row.id);
+          const isPrivate = Number(extra.is_private) === 1;
+          books.push({
+            ...enrichBook(row, extra, analytics),
+            isPrivate,
+            shareToken: isPrivate ? extra.share_token : null,
+            readUrl: buildShareUrl(env, row.id, isPrivate, extra.share_token),
+            analytics,
+          });
+        }
+        books.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+        return jsonResponse({ books, total: books.length }, 200, cors);
+      }
+
+      // GET / PATCH / DELETE /api/publish/my-books/:bookId
+      const myBookMatch = pathname.match(/^\/api\/publish\/my-books\/([^/]+)$/);
+      if (myBookMatch) {
+        const account = await getAuthenticatedAuthor(request, env);
+        if (!account) return jsonResponse({ error: 'Author sign-in required.' }, 401, cors);
+        const bookId = decodeURIComponent(myBookMatch[1]);
+        if (!ID_PATTERN.test(bookId)) return jsonResponse({ error: 'Invalid book ID.' }, 400, cors);
+        const extra = await getBookExtra(env, bookId);
+        if (!extra || extra.owner_id !== account.id) {
+          return jsonResponse({ error: 'Book not found in your Novel Desk.' }, 404, cors);
+        }
+        const row = await env.DB.prepare('SELECT * FROM books WHERE id = ?')
+          .bind(bookId)
+          .first<BookRow>();
+        if (!row) return jsonResponse({ error: 'Book not found.' }, 404, cors);
+
+        if (request.method === 'GET') {
+          const obj = await env.BOOKS.get(row.package_key);
+          const stored = obj ? (JSON.parse(await obj.text()) as Record<string, unknown>) : null;
+          const analytics = await getBookAnalytics(env, bookId);
+          const isPrivate = Number(extra.is_private) === 1;
+          return jsonResponse(
+            {
+              book: {
+                ...enrichBook(row, extra, analytics),
+                isPrivate,
+                shareToken: isPrivate ? extra.share_token : null,
+                readUrl: buildShareUrl(env, bookId, isPrivate, extra.share_token),
+                analytics,
+                chapters: stored && Array.isArray(stored.editableChapters) ? stored.editableChapters : [],
+              },
+            },
+            200,
+            cors
+          );
+        }
+
+        if (request.method === 'PATCH') {
+          const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+          const now = new Date().toISOString();
+          const title = body.title !== undefined ? cleanText(body.title, 120) : row.title;
+          const description = body.description !== undefined ? cleanText(body.description, 600) : row.description;
+          const category = body.category !== undefined ? cleanText(body.category, 60) : row.category;
+          const language = body.language !== undefined ? cleanText(body.language, 40) : row.language;
+          const subtitle = body.subtitle !== undefined ? cleanText(body.subtitle, 160) : extra.subtitle;
+          const endNote = body.endNote !== undefined ? cleanText(body.endNote, 120) : extra.end_note;
+          const paperTheme = body.paperTheme !== undefined ? normalizePaperTone(body.paperTheme) : extra.paper_theme;
+          const status: 'published' | 'unpublished' =
+            body.status === 'published' || body.status === 'unpublished' ? body.status : row.status;
+
+          let isPrivate = Number(extra.is_private) === 1;
+          if (body.visibility === 'private' || body.visibility === 'unlisted') isPrivate = true;
+          if (body.visibility === 'public') isPrivate = false;
+          if (typeof body.isPrivate === 'boolean') isPrivate = body.isPrivate;
+
+          let shareToken = extra.share_token;
+          if (isPrivate && (!shareToken || body.regenerateShareToken === true)) {
+            shareToken = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(24)));
+          } else if (!isPrivate) {
+            shareToken = null;
+          }
+
+          if (title.length < 2 || !SAFE_CATEGORIES.has(category) || !SAFE_LANGUAGES.has(language)) {
+            return jsonResponse({ error: 'Valid title, category, and language are required.' }, 400, cors);
+          }
+
+          const visibility: 'public' | 'unlisted' = isPrivate ? 'unlisted' : 'public';
+          let coverKey = row.cover_key;
+          let coverMime = row.cover_mime;
+          let coverVerBump = 0;
+
+          if (body.coverDataUrl) {
+            const cover = parseCoverDataUrl(body.coverDataUrl, MAX_COVER_BYTES);
+            if (!cover) {
+              return jsonResponse({ error: 'Cover must be JPEG, PNG, or WebP within 5 MB.' }, 400, cors);
+            }
+            const nextCoverKey = `covers/${bookId}.${cover.ext}`;
+            await env.BOOKS.put(nextCoverKey, cover.bytes, {
+              httpMetadata: { contentType: cover.mime, cacheControl: isPrivate ? 'private, max-age=120' : 'public, max-age=300' },
+            });
+            if (coverKey && coverKey !== nextCoverKey) await env.BOOKS.delete(coverKey);
+            coverKey = nextCoverKey;
+            coverMime = cover.mime;
+            coverVerBump = 1;
+          }
+
+          let pageCount = row.page_count;
+          let chapterCount = row.chapter_count;
+          let sizeBytes = row.encrypted_size_bytes;
+          let checksum = row.ciphertext_sha256;
+          let settingsJson = row.settings_json;
+
+          if (body.content && typeof body.content === 'object') {
+            const built = sanitizeSimpleContent(body.content, {
+              title,
+              subtitle,
+              authorName: row.author_display_name,
+              language,
+              category,
+              endNote,
+              paperTone: paperTheme,
+            });
+            if (!built) return jsonResponse({ error: 'Invalid book content.' }, 400, cors);
+            const encoded = new TextEncoder().encode(
+              JSON.stringify({ ...built.payload, editableChapters: built.editableChapters })
+            );
+            if (encoded.byteLength > MAX_PACKAGE_BYTES) {
+              return jsonResponse({ error: 'Book content exceeds configured size limit.' }, 413, cors);
+            }
+            await env.BOOKS.put(row.package_key, encoded, {
+              httpMetadata: { contentType: 'application/json', cacheControl: 'private, no-store' },
+            });
+            pageCount = built.pageCount;
+            chapterCount = built.chapterCount;
+            sizeBytes = encoded.byteLength;
+            checksum = await sha256Hex(encoded);
+            settingsJson = JSON.stringify(built.settings);
+          }
+
+          await env.DB.prepare(
+            `UPDATE books SET title = ?, description = ?, category = ?, language = ?, visibility = ?, status = ?,
+             page_count = ?, chapter_count = ?, encrypted_size_bytes = ?, ciphertext_sha256 = ?,
+             settings_json = ?, cover_key = ?, cover_mime = ?, cover_version = COALESCE(cover_version, 1) + ?,
+             edition = edition + ?, updated_at = ? WHERE id = ?`
+          )
+            .bind(
+              title,
+              description,
+              category,
+              language,
+              visibility,
+              status,
+              pageCount,
+              chapterCount,
+              sizeBytes,
+              checksum,
+              settingsJson,
+              coverKey,
+              coverMime,
+              coverVerBump,
+              body.content ? 1 : 0,
+              now,
+              bookId
+            )
+            .run();
+
+          await env.DB.prepare(
+            `UPDATE book_extra SET is_private = ?, share_token = ?, paper_theme = ?, subtitle = ?, end_note = ?, updated_at = ?
+             WHERE book_id = ?`
+          )
+            .bind(isPrivate ? 1 : 0, shareToken, paperTheme, subtitle, endNote, now, bookId)
+            .run();
+
+          const updatedRow = await env.DB.prepare('SELECT * FROM books WHERE id = ?').bind(bookId).first<BookRow>();
+          const updatedExtra = await getBookExtra(env, bookId);
+          const analytics = await getBookAnalytics(env, bookId);
+          return jsonResponse(
+            {
+              book: {
+                ...enrichBook(updatedRow!, updatedExtra, analytics),
+                isPrivate,
+                shareToken: isPrivate ? shareToken : null,
+                readUrl: buildShareUrl(env, bookId, isPrivate, shareToken),
+                analytics,
+              },
+            },
+            200,
+            cors
+          );
+        }
+
+        if (request.method === 'DELETE') {
+          await env.BOOKS.delete(row.package_key);
+          if (row.cover_key) await env.BOOKS.delete(row.cover_key);
+          await env.DB.prepare('DELETE FROM book_extra WHERE book_id = ?').bind(bookId).run();
+          await env.DB.prepare('DELETE FROM book_viewers WHERE book_id = ?').bind(bookId).run();
+          await env.DB.prepare('DELETE FROM book_page_views WHERE book_id = ?').bind(bookId).run();
+          await env.DB.prepare('DELETE FROM books WHERE id = ?').bind(bookId).run();
+          await env.DB.prepare(
+            'DELETE FROM authors WHERE slug = ? AND NOT EXISTS (SELECT 1 FROM books WHERE author_slug = ?)'
+          )
+            .bind(row.author_slug, row.author_slug)
+            .run();
+          return jsonResponse({ deleted: true, bookId }, 200, cors);
+        }
+      }
+
       // GET /api/publish/config
       if (request.method === 'GET' && pathname === '/api/publish/config') {
         const storageUsedBytes = await getTotalStorageUsed(env);
@@ -768,9 +1501,9 @@ export default {
         );
       }
 
-      // Book routes: /api/publish/books/:bookId(/package|/cover)?
-      const bookRoute = pathname.match(/^\/api\/publish\/books\/([^/]+)(?:\/(package|cover))?$/);
-      if (request.method === 'GET' && bookRoute) {
+      // Book routes: /api/publish/books/:bookId(/package|/cover|/content|/analytics|/track)?
+      const bookRoute = pathname.match(/^\/api\/publish\/books\/([^/]+)(?:\/(package|cover|content|analytics|track))?$/);
+      if (bookRoute) {
         const bookId = decodeURIComponent(bookRoute[1]);
         const sub = bookRoute[2];
         if (!ID_PATTERN.test(bookId)) {
@@ -780,66 +1513,205 @@ export default {
           .bind(bookId)
           .first<BookRow>();
         if (!row) return jsonResponse({ error: 'Book not found.' }, 404, cors);
-        if (row.status !== 'published' || (row.moderation_status && row.moderation_status !== 'approved')) {
-          return jsonResponse({ error: 'This publication is currently unpublished.' }, 403, cors);
-        }
+        const extra = await getBookExtra(env, bookId);
+        const isPrivate = extra ? Number(extra.is_private) === 1 : row.visibility !== 'public';
+        const providedToken = cleanText(url.searchParams.get('token'), 96);
 
-        if (!sub) {
-          return jsonResponse({ book: toPublicBook(row) }, 200, cors);
-        }
-
-        if (sub === 'cover') {
-          const obj = await env.BOOKS.get(row.cover_key);
-          if (!obj) return new Response(null, { status: 404, headers: cors });
-          return new Response(await obj.arrayBuffer(), {
-            status: 200,
-            headers: {
-              'Content-Type': row.cover_mime,
-              'Cache-Control': 'public, max-age=300',
-              ...cors,
-            },
-          });
-        }
-
-        if (sub === 'package') {
-          if (!checkRateLimit('read-pkg', ip, 90, 60_000)) {
-            return jsonResponse({ error: 'Too many requests.' }, 429, cors);
+        const canAccessPrivate = async (tokenOverride?: string): Promise<boolean> => {
+          if (!isPrivate) return true;
+          const candidate = tokenOverride || providedToken;
+          if (extra?.share_token && candidate && (await timingSafeEqualDigestStrings(candidate, extra.share_token))) {
+            return true;
           }
-          const obj = await env.BOOKS.get(row.package_key);
-          if (!obj) return jsonResponse({ error: 'Encrypted package is unavailable.' }, 404, cors);
+          const author = await getAuthenticatedAuthor(request, env);
+          return Boolean(author && extra?.owner_id && author.id === extra.owner_id);
+        };
 
-          await env.DB.prepare('UPDATE books SET read_count = read_count + 1 WHERE id = ?')
-            .bind(bookId)
-            .run();
-          await env.DB.prepare(
-            'UPDATE platform_stats SET total_read_requests = total_read_requests + 1, updated_at = ? WHERE id = 1'
-          )
-            .bind(new Date().toISOString())
-            .run();
+        // POST /api/publish/books/:bookId/track — record IP-hashed unique viewer and pages seen
+        if (request.method === 'POST' && sub === 'track') {
+          if (!checkRateLimit('track', ip, 180, 60_000)) {
+            return jsonResponse({ error: 'Too many analytics updates.' }, 429, cors);
+          }
+          const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+          const bodyToken = cleanText(body.token, 96);
+          if (!(await canAccessPrivate(bodyToken))) {
+            return jsonResponse({ error: 'Unauthorized.' }, 403, cors);
+          }
+          const event = body.event === 'page' ? 'page' : 'view';
+          const now = new Date().toISOString();
+          const ipHash = await hashViewerIp(bookId, ip, env);
 
-          return new Response(await obj.arrayBuffer(), {
-            status: 200,
-            headers: {
-              'Content-Type': 'application/json; charset=utf-8',
-              'Cache-Control': 'private, no-store',
-              'X-Chithrika-Integrity': row.ciphertext_sha256,
-              ...cors,
-            },
-          });
+          if (event === 'view') {
+            await env.DB.prepare(
+              `INSERT INTO book_viewers (book_id, ip_hash, view_count, first_viewed_at, last_viewed_at)
+               VALUES (?, ?, 1, ?, ?)
+               ON CONFLICT(book_id, ip_hash) DO UPDATE SET
+                 view_count = view_count + 1,
+                 last_viewed_at = excluded.last_viewed_at`
+            )
+              .bind(bookId, ipHash, now, now)
+              .run();
+            await env.DB.prepare('UPDATE books SET read_count = read_count + 1 WHERE id = ?')
+              .bind(bookId)
+              .run();
+            await env.DB.prepare(
+              'UPDATE platform_stats SET total_read_requests = total_read_requests + 1, updated_at = ? WHERE id = 1'
+            )
+              .bind(now)
+              .run();
+          } else {
+            const pageIndex = Math.max(0, Math.min(2000, Math.floor(Number(body.pageIndex) || 0)));
+            await env.DB.prepare(
+              `INSERT INTO book_viewers (book_id, ip_hash, view_count, first_viewed_at, last_viewed_at)
+               VALUES (?, ?, 1, ?, ?)
+               ON CONFLICT(book_id, ip_hash) DO UPDATE SET
+                 last_viewed_at = excluded.last_viewed_at`
+            )
+              .bind(bookId, ipHash, now, now)
+              .run();
+            await env.DB.prepare(
+              `INSERT INTO book_page_views (book_id, ip_hash, page_index, view_count, last_viewed_at)
+               VALUES (?, ?, ?, 1, ?)
+               ON CONFLICT(book_id, ip_hash, page_index) DO UPDATE SET
+                 view_count = view_count + 1,
+                 last_viewed_at = excluded.last_viewed_at`
+            )
+              .bind(bookId, ipHash, pageIndex, now)
+              .run();
+          }
+
+          const analytics = await getBookAnalytics(env, bookId);
+          return jsonResponse({ analytics }, 200, cors);
+        }
+
+        if (request.method === 'GET') {
+          if (row.status !== 'published' || (row.moderation_status && row.moderation_status !== 'approved')) {
+            const author = await getAuthenticatedAuthor(request, env);
+            if (!author || !extra?.owner_id || author.id !== extra.owner_id) {
+              return jsonResponse({ error: 'This publication is currently unpublished.' }, 403, cors);
+            }
+          }
+
+          if (sub === 'analytics') {
+            if (!(await canAccessPrivate())) {
+              return jsonResponse({ error: 'Analytics are private for this book.' }, 403, cors);
+            }
+            const analytics = await getBookAnalytics(env, bookId);
+            return jsonResponse({ analytics }, 200, cors);
+          }
+
+          if (!sub) {
+            if (!(await canAccessPrivate())) {
+              return jsonResponse({ error: 'This book requires a valid private share link.' }, 403, cors);
+            }
+            const analytics = await getBookAnalytics(env, bookId);
+            return jsonResponse({ book: enrichBook(row, extra, analytics) }, 200, cors);
+          }
+
+          if (sub === 'cover') {
+            const obj = await env.BOOKS.get(row.cover_key);
+            if (!obj) return new Response(null, { status: 404, headers: cors });
+            return new Response(await obj.arrayBuffer(), {
+              status: 200,
+              headers: {
+                'Content-Type': row.cover_mime,
+                'Cache-Control': isPrivate ? 'private, max-age=120' : 'public, max-age=300',
+                ...cors,
+              },
+            });
+          }
+
+          if (sub === 'content') {
+            if (!checkRateLimit('read-content', ip, 120, 60_000)) {
+              return jsonResponse({ error: 'Too many requests.' }, 429, cors);
+            }
+            if (!(await canAccessPrivate())) {
+              return jsonResponse({ error: 'A valid private link is required to read this book.' }, 403, cors);
+            }
+            const obj = await env.BOOKS.get(row.package_key);
+            if (!obj) return jsonResponse({ error: 'Book content is unavailable.' }, 404, cors);
+            const rawText = await obj.text();
+            const parsed = JSON.parse(rawText);
+            const analytics = await getBookAnalytics(env, bookId);
+            const isPlain = extra?.content_format !== 'cpbk-v1' && parsed?.format !== 'chithrika-cpbk';
+            return new Response(
+              JSON.stringify({
+                book: enrichBook(row, extra, analytics),
+                content: isPlain ? parsed : null,
+                envelope: isPlain ? null : parsed,
+                analytics,
+              }),
+              {
+                status: 200,
+                headers: {
+                  'Content-Type': 'application/json; charset=utf-8',
+                  'Cache-Control': 'private, no-store',
+                  ...(isPrivate ? { 'X-Robots-Tag': 'noindex, noarchive' } : {}),
+                  ...cors,
+                },
+              }
+            );
+          }
+
+          if (sub === 'package') {
+            if (!checkRateLimit('read-pkg', ip, 90, 60_000)) {
+              return jsonResponse({ error: 'Too many requests.' }, 429, cors);
+            }
+            if (!(await canAccessPrivate())) {
+              return jsonResponse({ error: 'Unauthorized.' }, 403, cors);
+            }
+            const obj = await env.BOOKS.get(row.package_key);
+            if (!obj) return jsonResponse({ error: 'Book package is unavailable.' }, 404, cors);
+
+            const now = new Date().toISOString();
+            const ipHash = await hashViewerIp(bookId, ip, env);
+            await env.DB.prepare(
+              `INSERT INTO book_viewers (book_id, ip_hash, view_count, first_viewed_at, last_viewed_at)
+               VALUES (?, ?, 1, ?, ?)
+               ON CONFLICT(book_id, ip_hash) DO UPDATE SET
+                 view_count = view_count + 1,
+                 last_viewed_at = excluded.last_viewed_at`
+            )
+              .bind(bookId, ipHash, now, now)
+              .run();
+            await env.DB.prepare('UPDATE books SET read_count = read_count + 1 WHERE id = ?')
+              .bind(bookId)
+              .run();
+            await env.DB.prepare(
+              'UPDATE platform_stats SET total_read_requests = total_read_requests + 1, updated_at = ? WHERE id = 1'
+            )
+              .bind(now)
+              .run();
+
+            return new Response(await obj.arrayBuffer(), {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Cache-Control': 'private, no-store',
+                'X-Chithrika-Integrity': row.ciphertext_sha256,
+                ...cors,
+              },
+            });
+          }
         }
       }
 
-      // POST /api/publish/books
+      // POST /api/publish/books — supports simple direct publishing (NO key/SHA needed) and legacy .cpbk
       if (request.method === 'POST' && pathname === '/api/publish/books') {
-        if (!checkRateLimit('publish', ip, 12, 10 * 60_000)) {
+        if (!checkRateLimit('publish', ip, 16, 10 * 60_000)) {
           return jsonResponse({ error: 'Too many publish attempts. Wait a moment.' }, 429, cors);
         }
+        const ownerAccount = await getAuthenticatedAuthor(request, env);
         const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
         const title = cleanText(body.title, 120);
+        const subtitle = cleanText(body.subtitle, 160);
         const description = cleanText(body.description, 600);
+        const endNote = cleanText(body.endNote, 120) || 'THE END';
         const category = cleanText(body.category, 60);
         const language = cleanText(body.language, 40);
-        const visibility: 'public' | 'unlisted' = body.visibility === 'unlisted' ? 'unlisted' : 'public';
+        const isPrivate =
+          body.visibility === 'private' || body.visibility === 'unlisted' || body.isPrivate === true;
+        const visibility: 'public' | 'unlisted' = isPrivate ? 'unlisted' : 'public';
         const tags = (Array.isArray(body.tags) ? body.tags : [])
           .map((t) => cleanText(t, 28))
           .filter(Boolean)
@@ -847,12 +1719,18 @@ export default {
         const authorRaw = (body.author && typeof body.author === 'object'
           ? body.author
           : {}) as Record<string, unknown>;
-        const displayName = cleanText(authorRaw.displayName, 80);
-        const bio = cleanText(authorRaw.bio, 400);
+        const displayName =
+          cleanText(authorRaw.displayName, 80) || ownerAccount?.display_name || '';
+        const bio = cleanText(authorRaw.bio, 400) || ownerAccount?.bio || '';
+        const paperTheme = normalizePaperTone(
+          body.paperTheme || (body.content as Record<string, unknown> | undefined)?.paperTone
+        );
+        const status: 'published' | 'unpublished' =
+          body.status === 'unpublished' ? 'unpublished' : 'published';
 
-        if (title.length < 2 || description.length < 10 || displayName.length < 2) {
+        if (title.length < 2 || displayName.length < 2) {
           await bumpFailedUpload(env);
-          return jsonResponse({ error: 'Title, description, and author name are required.' }, 400, cors);
+          return jsonResponse({ error: 'Book title and author name are required.' }, 400, cors);
         }
         if (!SAFE_CATEGORIES.has(category) || !SAFE_LANGUAGES.has(language)) {
           await bumpFailedUpload(env);
@@ -862,17 +1740,58 @@ export default {
         const cover = parseCoverDataUrl(body.coverDataUrl, MAX_COVER_BYTES);
         if (!cover) {
           await bumpFailedUpload(env);
-          return jsonResponse({ error: 'Cover must be JPEG, PNG, or WebP within size limits.' }, 400, cors);
+          return jsonResponse({ error: 'Cover must be JPEG, PNG, or WebP within 5 MB.' }, 400, cors);
         }
 
-        const pkg = await sanitizeEnvelope(body.encryptedPackage, MAX_PACKAGE_BYTES);
-        if (!pkg) {
-          await bumpFailedUpload(env);
-          return jsonResponse({ error: 'Invalid or corrupted encrypted Chithrika package.' }, 400, cors);
+        const isLegacyEncrypted = Boolean(body.encryptedPackage && !body.content);
+        let storedBytes: Uint8Array;
+        let pageCount = 1;
+        let chapterCount = 1;
+        let checksum = '';
+        let settingsObj: Record<string, unknown>;
+        let contentFormat: 'plain-json' | 'cpbk-v1' = 'plain-json';
+
+        if (isLegacyEncrypted) {
+          const pkg = await sanitizeEnvelope(body.encryptedPackage, MAX_PACKAGE_BYTES);
+          if (!pkg) {
+            await bumpFailedUpload(env);
+            return jsonResponse({ error: 'Invalid encrypted package.' }, 400, cors);
+          }
+          storedBytes = pkg.encoded;
+          pageCount = pkg.pageCount;
+          chapterCount = pkg.chapterCount;
+          checksum = pkg.ciphertextSha256;
+          settingsObj = pkg.settings;
+          contentFormat = 'cpbk-v1';
+        } else {
+          const built = sanitizeSimpleContent(body.content || { chapters: body.chapters || [] }, {
+            title,
+            subtitle,
+            authorName: displayName,
+            language,
+            category,
+            endNote,
+            paperTone: paperTheme,
+          });
+          if (!built) {
+            await bumpFailedUpload(env);
+            return jsonResponse({ error: 'Book content is required.' }, 400, cors);
+          }
+          storedBytes = new TextEncoder().encode(
+            JSON.stringify({ ...built.payload, editableChapters: built.editableChapters })
+          );
+          if (storedBytes.byteLength > MAX_PACKAGE_BYTES) {
+            await bumpFailedUpload(env);
+            return jsonResponse({ error: 'Book content exceeds configured size limit.' }, 413, cors);
+          }
+          pageCount = built.pageCount;
+          chapterCount = built.chapterCount;
+          checksum = await sha256Hex(storedBytes);
+          settingsObj = built.settings;
         }
 
         const used = await getTotalStorageUsed(env);
-        if (used + pkg.encoded.byteLength > STORAGE_QUOTA_BYTES) {
+        if (used + storedBytes.byteLength > STORAGE_QUOTA_BYTES) {
           await bumpFailedUpload(env);
           return jsonResponse({ error: 'Storage quota reached.' }, 507, cors);
         }
@@ -880,15 +1799,21 @@ export default {
         const bookId = `bk_${bytesToHex(crypto.getRandomValues(new Uint8Array(5)))}`;
         const managementToken = randomToken('chk', 28);
         const recoveryCode = randomToken('rec', 18);
-        const packageKey = `packages/${bookId}.cpbk`;
+        const shareToken = isPrivate
+          ? bytesToBase64Url(crypto.getRandomValues(new Uint8Array(24)))
+          : null;
+        const packageKey = contentFormat === 'cpbk-v1' ? `packages/${bookId}.cpbk` : `books/${bookId}.json`;
         const coverKey = `covers/${bookId}.${cover.ext}`;
         const authorSlug = slugifyAuthor(displayName);
 
-        await env.BOOKS.put(packageKey, pkg.encoded, {
+        await env.BOOKS.put(packageKey, storedBytes, {
           httpMetadata: { contentType: 'application/json', cacheControl: 'private, no-store' },
         });
         await env.BOOKS.put(coverKey, cover.bytes, {
-          httpMetadata: { contentType: cover.mime, cacheControl: 'public, max-age=300' },
+          httpMetadata: {
+            contentType: cover.mime,
+            cacheControl: isPrivate ? 'private, max-age=120' : 'public, max-age=300',
+          },
         });
 
         try {
@@ -907,21 +1832,22 @@ export default {
               author_preferred_method, author_public_email, author_public_phone,
               author_whatsapp_number, author_social_json, private_contact_hash,
               management_token_hash, recovery_code_hash, published_at, updated_at, read_count
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'published', 'approved', 0, 1, 1, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'approved', 0, 1, 1, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
           )
             .bind(
               bookId,
               title,
-              description,
+              description || '',
               category,
               language,
               JSON.stringify(tags),
               visibility,
-              pkg.pageCount,
-              pkg.chapterCount,
-              pkg.encoded.byteLength,
-              pkg.ciphertextSha256,
-              JSON.stringify(pkg.settings),
+              status,
+              pageCount,
+              chapterCount,
+              storedBytes.byteLength,
+              checksum,
+              JSON.stringify(settingsObj),
               packageKey,
               coverKey,
               cover.mime,
@@ -937,6 +1863,23 @@ export default {
               await hashSecret(managementToken),
               await hashSecret(recoveryCode),
               now,
+              now
+            )
+            .run();
+
+          await env.DB.prepare(
+            `INSERT INTO book_extra (book_id, owner_id, is_private, share_token, content_format, paper_theme, subtitle, end_note, pricing_mode, price_cents, currency, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'free', 0, 'INR', ?)`
+          )
+            .bind(
+              bookId,
+              ownerAccount?.id || null,
+              isPrivate ? 1 : 0,
+              shareToken,
+              contentFormat,
+              paperTheme,
+              subtitle,
+              endNote,
               now
             )
             .run();
@@ -968,19 +1911,29 @@ export default {
             .bind(now)
             .run();
 
+          const readPath = isPrivate && shareToken
+            ? `/read/private?token=${encodeURIComponent(shareToken)}`
+            : `/read/${bookId}`;
+
+          const coverVer = 1;
           return jsonResponse(
             {
               bookId,
               edition: 1,
-              readPath: `/read/${bookId}`,
-              detailPath: `/books/${bookId}`,
+              readPath,
+              detailPath: isPrivate && shareToken ? readPath : `/books/${bookId}`,
+              readUrl: buildShareUrl(env, bookId, isPrivate, shareToken),
+              coverUrl: `/api/publish/books/${encodeURIComponent(bookId)}/cover?v=${coverVer}`,
+              shareToken: shareToken || undefined,
+              isPrivate,
+              visibility: isPrivate ? 'private' : 'public',
+              pageCount,
+              chapterCount,
+              paperTheme,
+              encryptedSizeBytes: storedBytes.byteLength,
               managementToken,
               recoveryCode,
-              ciphertextSha256: pkg.ciphertextSha256,
-              encryptedSizeBytes: pkg.encoded.byteLength,
-              visibility,
-              warning:
-                'Save your management token and recovery code now. They are stored only as cryptographic hashes and cannot be displayed again.',
+              ...(isLegacyEncrypted ? { ciphertextSha256: checksum } : {}),
             },
             201,
             cors
@@ -1069,6 +2022,7 @@ export default {
 
         if (request.method === 'PATCH' && !sub) {
           const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+          const existingExtra = await getBookExtra(env, bookId);
           const title = body.title !== undefined ? cleanText(body.title, 120) : row.title;
           const description =
             body.description !== undefined ? cleanText(body.description, 600) : row.description;
@@ -1077,24 +2031,53 @@ export default {
           const tagsJson = Array.isArray(body.tags)
             ? JSON.stringify(body.tags.map((t) => cleanText(t, 28)).filter(Boolean).slice(0, 8))
             : row.tags_json;
-          const visibility =
-            body.visibility === 'public' || body.visibility === 'unlisted'
-              ? body.visibility
-              : row.visibility;
+
+          const hasVisibilityPatch =
+            body.visibility === 'public' ||
+            body.visibility === 'unlisted' ||
+            body.visibility === 'private' ||
+            typeof body.isPrivate === 'boolean';
+          const isPrivate = hasVisibilityPatch
+            ? body.visibility === 'private' || body.visibility === 'unlisted' || body.isPrivate === true
+            : Boolean(existingExtra?.is_private || row.visibility === 'unlisted');
+          const visibility: 'public' | 'unlisted' = isPrivate ? 'unlisted' : 'public';
+
           const status =
             body.status === 'published' || body.status === 'unpublished'
               ? body.status
               : row.status;
 
-          if (
-            title.length < 2 ||
-            description.length < 10 ||
-            !SAFE_CATEGORIES.has(category) ||
-            !SAFE_LANGUAGES.has(language)
-          ) {
+          const subtitle =
+            body.subtitle !== undefined ? cleanText(body.subtitle, 160) : existingExtra?.subtitle || '';
+          const endNote =
+            body.endNote !== undefined
+              ? cleanText(body.endNote, 120) || 'THE END'
+              : existingExtra?.end_note || 'THE END';
+          const paperTheme =
+            body.paperTheme !== undefined
+              ? normalizePaperTone(body.paperTheme)
+              : normalizePaperTone(existingExtra?.paper_theme);
+          const pricingMode =
+            body.pricingMode === 'paid' || body.pricingMode === 'free'
+              ? body.pricingMode
+              : existingExtra?.pricing_mode === 'paid'
+                ? 'paid'
+                : 'free';
+          const priceCents =
+            typeof body.priceCents === 'number' && Number.isFinite(body.priceCents) && body.priceCents >= 0
+              ? Math.round(body.priceCents)
+              : Number(existingExtra?.price_cents || 0);
+          const currency =
+            body.currency !== undefined
+              ? cleanText(body.currency, 8).toUpperCase() || 'INR'
+              : existingExtra?.currency || 'INR';
+
+          if (title.length < 2 || !SAFE_CATEGORIES.has(category) || !SAFE_LANGUAGES.has(language)) {
             return jsonResponse({ error: 'Invalid metadata fields.' }, 400, cors);
           }
 
+          let authorDisplayName = row.author_display_name;
+          let authorSlug = row.author_slug;
           let authorBio = row.author_bio;
           let pref = row.author_preferred_method;
           let email = row.author_public_email;
@@ -1104,6 +2087,13 @@ export default {
 
           if (body.author && typeof body.author === 'object') {
             const a = body.author as Record<string, unknown>;
+            if (a.displayName !== undefined) {
+              const nextName = cleanText(a.displayName, 80);
+              if (nextName.length >= 2) {
+                authorDisplayName = nextName;
+                authorSlug = slugifyAuthor(nextName);
+              }
+            }
             if (a.bio !== undefined) authorBio = cleanText(a.bio, 400) || null;
             if (a.makeContactPublic !== undefined) {
               const c = buildAuthorContact(a);
@@ -1116,9 +2106,91 @@ export default {
           }
 
           const now = new Date().toISOString();
+          let shareToken = existingExtra?.share_token || null;
+          if (isPrivate) {
+            if (!shareToken || body.regenerateShareToken === true) {
+              shareToken = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(24)));
+            }
+          } else {
+            shareToken = null;
+          }
+
+          let nextCoverKey = row.cover_key;
+          let nextCoverMime = row.cover_mime;
+          let coverVersionInc = 0;
+          if (typeof body.coverDataUrl === 'string' && body.coverDataUrl.length > 0) {
+            const cover = parseCoverDataUrl(body.coverDataUrl, MAX_COVER_BYTES);
+            if (!cover) {
+              return jsonResponse({ error: 'Cover must be JPEG, PNG, or WebP within size limits.' }, 400, cors);
+            }
+            nextCoverKey = `covers/${bookId}.${cover.ext}`;
+            nextCoverMime = cover.mime;
+            await env.BOOKS.put(nextCoverKey, cover.bytes, {
+              httpMetadata: {
+                contentType: cover.mime,
+                cacheControl: isPrivate ? 'private, max-age=120' : 'public, max-age=300',
+              },
+            });
+            if (row.cover_key !== nextCoverKey) {
+              await env.BOOKS.delete(row.cover_key);
+            }
+            coverVersionInc = 1;
+          }
+
+          let nextEdition = row.edition;
+          let nextPageCount = row.page_count;
+          let nextChapterCount = row.chapter_count;
+          let nextSizeBytes = row.encrypted_size_bytes;
+          let nextChecksum = row.ciphertext_sha256;
+          let nextSettingsJson = row.settings_json;
+          let nextPackageKey = row.package_key;
+          let nextContentFormat = existingExtra?.content_format || 'plain-json';
+
+          if (body.content && typeof body.content === 'object') {
+            const built = sanitizeSimpleContent(body.content, {
+              title,
+              subtitle,
+              authorName: authorDisplayName,
+              language,
+              category,
+              endNote,
+              paperTone: paperTheme,
+            });
+            if (!built) {
+              return jsonResponse({ error: 'Invalid book content.' }, 400, cors);
+            }
+            const storedBytes = new TextEncoder().encode(
+              JSON.stringify({ ...built.payload, editableChapters: built.editableChapters })
+            );
+            if (storedBytes.byteLength > MAX_PACKAGE_BYTES) {
+              return jsonResponse({ error: 'Book content exceeds configured size limit.' }, 413, cors);
+            }
+            const used = await getTotalStorageUsed(env);
+            if (used - row.encrypted_size_bytes + storedBytes.byteLength > STORAGE_QUOTA_BYTES) {
+              return jsonResponse({ error: 'Storage quota exceeded.' }, 507, cors);
+            }
+            nextPackageKey = `books/${bookId}.json`;
+            await env.BOOKS.put(nextPackageKey, storedBytes, {
+              httpMetadata: { contentType: 'application/json', cacheControl: 'private, no-store' },
+            });
+            if (row.package_key !== nextPackageKey) {
+              await env.BOOKS.delete(row.package_key);
+            }
+            nextEdition = row.edition + 1;
+            nextPageCount = built.pageCount;
+            nextChapterCount = built.chapterCount;
+            nextSizeBytes = storedBytes.byteLength;
+            nextChecksum = await sha256Hex(storedBytes);
+            nextSettingsJson = JSON.stringify(built.settings);
+            nextContentFormat = 'plain-json';
+          }
+
           await env.DB.prepare(
             `UPDATE books SET title = ?, description = ?, category = ?, language = ?, tags_json = ?,
-             visibility = ?, status = ?, author_bio = ?, author_preferred_method = ?,
+             visibility = ?, status = ?, edition = ?, cover_version = COALESCE(cover_version, 1) + ?,
+             page_count = ?, chapter_count = ?, encrypted_size_bytes = ?, ciphertext_sha256 = ?,
+             settings_json = ?, package_key = ?, cover_key = ?, cover_mime = ?,
+             author_slug = ?, author_display_name = ?, author_bio = ?, author_preferred_method = ?,
              author_public_email = ?, author_public_phone = ?, author_whatsapp_number = ?,
              author_social_json = ?, updated_at = ? WHERE id = ?`
           )
@@ -1130,6 +2202,18 @@ export default {
               tagsJson,
               visibility,
               status,
+              nextEdition,
+              coverVersionInc,
+              nextPageCount,
+              nextChapterCount,
+              nextSizeBytes,
+              nextChecksum,
+              nextSettingsJson,
+              nextPackageKey,
+              nextCoverKey,
+              nextCoverMime,
+              authorSlug,
+              authorDisplayName,
               authorBio,
               pref,
               email,
@@ -1141,21 +2225,76 @@ export default {
             )
             .run();
 
+          await env.DB.prepare(
+            `INSERT INTO book_extra (book_id, owner_id, is_private, share_token, content_format, paper_theme, subtitle, end_note, pricing_mode, price_cents, currency, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(book_id) DO UPDATE SET
+               is_private = excluded.is_private,
+               share_token = excluded.share_token,
+               content_format = excluded.content_format,
+               paper_theme = excluded.paper_theme,
+               subtitle = excluded.subtitle,
+               end_note = excluded.end_note,
+               pricing_mode = excluded.pricing_mode,
+               price_cents = excluded.price_cents,
+               currency = excluded.currency,
+               updated_at = excluded.updated_at`
+          )
+            .bind(
+              bookId,
+              existingExtra?.owner_id || null,
+              isPrivate ? 1 : 0,
+              shareToken,
+              nextContentFormat,
+              paperTheme,
+              subtitle,
+              endNote,
+              pricingMode,
+              priceCents,
+              currency,
+              now
+            )
+            .run();
+
           if (body.author && typeof body.author === 'object') {
             await env.DB.prepare(
-              `UPDATE authors SET bio = ?, preferred_method = ?, public_email = ?,
-               public_phone = ?, whatsapp_number = ?, social_json = ?, updated_at = ?
-               WHERE slug = ?`
+              `INSERT INTO authors (slug, display_name, bio, preferred_method, public_email, public_phone, whatsapp_number, social_json, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(slug) DO UPDATE SET
+                 display_name = excluded.display_name,
+                 bio = excluded.bio,
+                 preferred_method = excluded.preferred_method,
+                 public_email = excluded.public_email,
+                 public_phone = excluded.public_phone,
+                 whatsapp_number = excluded.whatsapp_number,
+                 social_json = excluded.social_json,
+                 updated_at = excluded.updated_at`
             )
-              .bind(authorBio, pref, email, phone, whatsapp, socialJson, now, row.author_slug)
+              .bind(authorSlug, authorDisplayName, authorBio, pref, email, phone, whatsapp, socialJson, now)
               .run();
           }
 
           const updated = await env.DB.prepare('SELECT * FROM books WHERE id = ?')
             .bind(bookId)
             .first<BookRow>();
+          const updatedExtra = await getBookExtra(env, bookId);
+          const analytics = await getBookAnalytics(env, bookId);
+          const readUrl = buildShareUrl(env, bookId, isPrivate, shareToken);
+          const coverVer = Number(updated?.cover_version || updated?.edition || 1);
           return jsonResponse(
-            { book: { ...toPublicBook(updated!), privateContactSaved: Boolean(updated!.private_contact_hash) } },
+            {
+              book: {
+                ...enrichBook(updated!, updatedExtra, analytics),
+                privateContactSaved: Boolean(updated!.private_contact_hash),
+              },
+              readUrl,
+              shareToken: shareToken || undefined,
+              isPrivate,
+              coverUrl: `/api/publish/books/${encodeURIComponent(bookId)}/cover?v=${coverVer}`,
+              pageCount: nextPageCount,
+              chapterCount: nextChapterCount,
+              analytics,
+            },
             200,
             cors
           );
@@ -1189,8 +2328,9 @@ export default {
           const updated = await env.DB.prepare('SELECT * FROM books WHERE id = ?')
             .bind(bookId)
             .first<BookRow>();
+          const updatedExtra = await getBookExtra(env, bookId);
           return jsonResponse(
-            { book: { ...toPublicBook(updated!), privateContactSaved: Boolean(updated!.private_contact_hash) } },
+            { book: { ...enrichBook(updated!, updatedExtra), privateContactSaved: Boolean(updated!.private_contact_hash) } },
             200,
             cors
           );
@@ -1201,35 +2341,122 @@ export default {
             return jsonResponse({ error: 'Too many edition replacements. Wait a moment.' }, 429, cors);
           }
           const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
-          const pkg = await sanitizeEnvelope(body.encryptedPackage, MAX_PACKAGE_BYTES);
-          if (!pkg) {
-            await bumpFailedUpload(env);
-            return jsonResponse({ error: 'Invalid encrypted package.' }, 400, cors);
-          }
-          const used = await getTotalStorageUsed(env);
-          if (used - row.encrypted_size_bytes + pkg.encoded.byteLength > STORAGE_QUOTA_BYTES) {
-            await bumpFailedUpload(env);
-            return jsonResponse({ error: 'Storage quota exceeded.' }, 507, cors);
-          }
-          await env.BOOKS.put(row.package_key, pkg.encoded, {
-            httpMetadata: { contentType: 'application/json', cacheControl: 'private, no-store' },
-          });
+          const existingExtra = await getBookExtra(env, bookId);
           const now = new Date().toISOString();
-          await env.DB.prepare(
-            `UPDATE books SET edition = edition + 1, page_count = ?, chapter_count = ?,
-             encrypted_size_bytes = ?, ciphertext_sha256 = ?, settings_json = ?, updated_at = ?
-             WHERE id = ?`
-          )
-            .bind(
-              pkg.pageCount,
-              pkg.chapterCount,
-              pkg.encoded.byteLength,
-              pkg.ciphertextSha256,
-              JSON.stringify(pkg.settings),
-              now,
-              bookId
+
+          if (body.content && typeof body.content === 'object') {
+            const paperTheme = normalizePaperTone(
+              body.paperTheme || existingExtra?.paper_theme || (body.content as Record<string, unknown>).paperTone
+            );
+            const subtitle =
+              body.subtitle !== undefined ? cleanText(body.subtitle, 160) : existingExtra?.subtitle || '';
+            const endNote =
+              body.endNote !== undefined
+                ? cleanText(body.endNote, 120) || 'THE END'
+                : existingExtra?.end_note || 'THE END';
+            const built = sanitizeSimpleContent(body.content, {
+              title: row.title,
+              subtitle,
+              authorName: row.author_display_name,
+              language: row.language,
+              category: row.category,
+              endNote,
+              paperTone: paperTheme,
+            });
+            if (!built) {
+              await bumpFailedUpload(env);
+              return jsonResponse({ error: 'Invalid book content.' }, 400, cors);
+            }
+            const storedBytes = new TextEncoder().encode(
+              JSON.stringify({ ...built.payload, editableChapters: built.editableChapters })
+            );
+            if (storedBytes.byteLength > MAX_PACKAGE_BYTES) {
+              await bumpFailedUpload(env);
+              return jsonResponse({ error: 'Book content exceeds configured size limit.' }, 413, cors);
+            }
+            const used = await getTotalStorageUsed(env);
+            if (used - row.encrypted_size_bytes + storedBytes.byteLength > STORAGE_QUOTA_BYTES) {
+              await bumpFailedUpload(env);
+              return jsonResponse({ error: 'Storage quota exceeded.' }, 507, cors);
+            }
+            const nextKey = `books/${bookId}.json`;
+            await env.BOOKS.put(nextKey, storedBytes, {
+              httpMetadata: { contentType: 'application/json', cacheControl: 'private, no-store' },
+            });
+            if (row.package_key !== nextKey) {
+              await env.BOOKS.delete(row.package_key);
+            }
+            await env.DB.prepare(
+              `UPDATE books SET edition = edition + 1, page_count = ?, chapter_count = ?,
+               encrypted_size_bytes = ?, ciphertext_sha256 = ?, settings_json = ?, package_key = ?, updated_at = ?
+               WHERE id = ?`
             )
-            .run();
+              .bind(
+                built.pageCount,
+                built.chapterCount,
+                storedBytes.byteLength,
+                await sha256Hex(storedBytes),
+                JSON.stringify(built.settings),
+                nextKey,
+                now,
+                bookId
+              )
+              .run();
+            await env.DB.prepare(
+              `INSERT INTO book_extra (book_id, owner_id, is_private, share_token, content_format, paper_theme, subtitle, end_note, pricing_mode, price_cents, currency, updated_at)
+               VALUES (?, ?, ?, ?, 'plain-json', ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(book_id) DO UPDATE SET
+                 content_format = 'plain-json',
+                 paper_theme = excluded.paper_theme,
+                 subtitle = excluded.subtitle,
+                 end_note = excluded.end_note,
+                 updated_at = excluded.updated_at`
+            )
+              .bind(
+                bookId,
+                existingExtra?.owner_id || null,
+                existingExtra?.is_private || (row.visibility === 'unlisted' ? 1 : 0),
+                existingExtra?.share_token || null,
+                paperTheme,
+                subtitle,
+                endNote,
+                existingExtra?.pricing_mode || 'free',
+                Number(existingExtra?.price_cents || 0),
+                existingExtra?.currency || 'INR',
+                now
+              )
+              .run();
+          } else {
+            const pkg = await sanitizeEnvelope(body.encryptedPackage, MAX_PACKAGE_BYTES);
+            if (!pkg) {
+              await bumpFailedUpload(env);
+              return jsonResponse({ error: 'Invalid book package or content.' }, 400, cors);
+            }
+            const used = await getTotalStorageUsed(env);
+            if (used - row.encrypted_size_bytes + pkg.encoded.byteLength > STORAGE_QUOTA_BYTES) {
+              await bumpFailedUpload(env);
+              return jsonResponse({ error: 'Storage quota exceeded.' }, 507, cors);
+            }
+            await env.BOOKS.put(row.package_key, pkg.encoded, {
+              httpMetadata: { contentType: 'application/json', cacheControl: 'private, no-store' },
+            });
+            await env.DB.prepare(
+              `UPDATE books SET edition = edition + 1, page_count = ?, chapter_count = ?,
+               encrypted_size_bytes = ?, ciphertext_sha256 = ?, settings_json = ?, updated_at = ?
+               WHERE id = ?`
+            )
+              .bind(
+                pkg.pageCount,
+                pkg.chapterCount,
+                pkg.encoded.byteLength,
+                pkg.ciphertextSha256,
+                JSON.stringify(pkg.settings),
+                now,
+                bookId
+              )
+              .run();
+          }
+
           await env.DB.prepare(
             'UPDATE platform_stats SET total_uploads = total_uploads + 1, updated_at = ? WHERE id = 1'
           )
@@ -1238,8 +2465,9 @@ export default {
           const updated = await env.DB.prepare('SELECT * FROM books WHERE id = ?')
             .bind(bookId)
             .first<BookRow>();
+          const updatedExtra = await getBookExtra(env, bookId);
           return jsonResponse(
-            { book: { ...toPublicBook(updated!), privateContactSaved: Boolean(updated!.private_contact_hash) } },
+            { book: { ...enrichBook(updated!, updatedExtra), privateContactSaved: Boolean(updated!.private_contact_hash) } },
             200,
             cors
           );
@@ -1248,6 +2476,9 @@ export default {
         if (request.method === 'DELETE' && !sub) {
           await env.BOOKS.delete(row.package_key);
           await env.BOOKS.delete(row.cover_key);
+          await env.DB.prepare('DELETE FROM book_page_views WHERE book_id = ?').bind(bookId).run();
+          await env.DB.prepare('DELETE FROM book_viewers WHERE book_id = ?').bind(bookId).run();
+          await env.DB.prepare('DELETE FROM book_extra WHERE book_id = ?').bind(bookId).run();
           await env.DB.prepare('DELETE FROM books WHERE id = ?').bind(bookId).run();
           await env.DB.prepare(
             'DELETE FROM authors WHERE slug = ? AND NOT EXISTS (SELECT 1 FROM books WHERE author_slug = ?)'

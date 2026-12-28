@@ -71,11 +71,20 @@ interface StoredBook {
   coverMime: string;
   settings: {
     layout: 'spread' | 'single';
-    paperTone: 'obsidian' | 'warm-ink' | 'parchment';
+    paperTone: 'obsidian' | 'warm-ink' | 'parchment' | 'ivory' | 'coffee';
     aspectRatio: '3:4' | '4:5' | '2:3' | '16:10';
     direction: 'ltr' | 'rtl';
     showPageNumbers: boolean;
   };
+  ownerId?: string;
+  isPrivate?: boolean;
+  shareToken?: string | null;
+  contentFormat?: 'plain-json' | 'cpbk-v1';
+  subtitle?: string;
+  endNote?: string;
+  pricingMode?: 'free' | 'paid';
+  priceCents?: number;
+  currency?: string;
   author: {
     slug: string;
     displayName: string;
@@ -90,9 +99,45 @@ interface StoredBook {
   readCount: number;
 }
 
+interface AuthorAccount {
+  id: string;
+  email: string;
+  displayName: string;
+  bio?: string;
+  passwordHash: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface AuthorSession {
+  tokenHash: string;
+  accountId: string;
+  expiresAt: number;
+}
+
+interface BookViewerEntry {
+  bookId: string;
+  ipHash: string;
+  viewCount: number;
+  firstViewedAt: string;
+  lastViewedAt: string;
+}
+
+interface BookPageViewEntry {
+  bookId: string;
+  ipHash: string;
+  pageIndex: number;
+  viewCount: number;
+  lastViewedAt: string;
+}
+
 interface StoreDb {
   version: 1;
   books: StoredBook[];
+  accounts?: AuthorAccount[];
+  sessions?: AuthorSession[];
+  viewers?: BookViewerEntry[];
+  pageViews?: BookPageViewEntry[];
   stats: {
     totalUploads: number;
     totalReadRequests: number;
@@ -105,6 +150,10 @@ function defaultDb(): StoreDb {
   return {
     version: 1,
     books: [],
+    accounts: [],
+    sessions: [],
+    viewers: [],
+    pageViews: [],
     stats: {
       totalUploads: 0,
       totalReadRequests: 0,
@@ -126,6 +175,10 @@ function loadDb(): StoreDb {
     return {
       version: 1,
       books: Array.isArray(parsed.books) ? parsed.books : [],
+      accounts: Array.isArray(parsed.accounts) ? parsed.accounts : [],
+      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+      viewers: Array.isArray(parsed.viewers) ? parsed.viewers : [],
+      pageViews: Array.isArray(parsed.pageViews) ? parsed.pageViews : [],
       stats: {
         totalUploads: Number(parsed.stats?.totalUploads || 0),
         totalReadRequests: Number(parsed.stats?.totalReadRequests || 0),
@@ -451,12 +504,231 @@ function sanitizeEnvelope(raw: unknown): {
   };
 }
 
-function toPublicBook(book: StoredBook) {
+const SAFE_PAPER_TONES = new Set(['obsidian', 'warm-ink', 'parchment', 'ivory', 'coffee']);
+const SHARE_TOKEN_PATTERN = /^[a-zA-Z0-9_-]{20,96}$/;
+const AUTHOR_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const SIMPLE_EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function normalizePaperTone(raw: unknown): StoredBook['settings']['paperTone'] {
+  const val = cleanText(raw, 24).toLowerCase();
+  return SAFE_PAPER_TONES.has(val) ? (val as StoredBook['settings']['paperTone']) : 'ivory';
+}
+
+function hashViewerIpLocal(bookId: string, ip: string): string {
+  const salt = process.env.ANALYTICS_SALT || 'chithrika-viewer-salt-v1';
+  return crypto.createHash('sha256').update(`${bookId}|${ip || 'unknown'}|${salt}`).digest('hex');
+}
+
+function getBookAnalyticsLocal(db: StoreDb, bookId: string) {
+  const viewers = (db.viewers || []).filter((v) => v.bookId === bookId);
+  const pages = (db.pageViews || []).filter((p) => p.bookId === bookId);
+  const uniqueViewers = viewers.length;
+  const totalViews = viewers.reduce((acc, v) => acc + v.viewCount, 0);
+  const uniquePagesSeen = pages.length;
+  const totalPagesViewed = pages.reduce((acc, p) => acc + p.viewCount, 0);
+  const avgPagesPerViewer =
+    uniqueViewers > 0 ? Number((uniquePagesSeen / uniqueViewers).toFixed(1)) : 0;
+  let lastViewedAt: string | null = null;
+  for (const v of viewers) {
+    if (!lastViewedAt || Date.parse(v.lastViewedAt) > Date.parse(lastViewedAt)) {
+      lastViewedAt = v.lastViewedAt;
+    }
+  }
+  return {
+    bookId,
+    uniqueViewers,
+    totalViews,
+    totalPagesViewed,
+    uniquePagesSeen,
+    avgPagesPerViewer,
+    lastViewedAt,
+  };
+}
+
+function getAuthenticatedAuthorLocal(db: StoreDb, req: Request): AuthorAccount | null {
+  const token = extractBearerToken(req);
+  if (!token || !token.startsWith('aut_')) return null;
+  const tokenHash = hashSessionToken(token);
+  const sessions = db.sessions || [];
+  const session = sessions.find((s) => s.tokenHash === tokenHash);
+  if (!session) return null;
+  if (Date.now() > session.expiresAt) {
+    db.sessions = sessions.filter((s) => s.tokenHash !== tokenHash);
+    saveDb(db);
+    return null;
+  }
+  return (db.accounts || []).find((a) => a.id === session.accountId) || null;
+}
+
+function buildShareUrlLocal(req: Request, bookId: string, isPrivate: boolean, shareToken?: string | null): string {
+  const proto = req.header('x-forwarded-proto') || req.protocol || 'http';
+  const host = req.header('host') || `localhost:${PORT}`;
+  const base = (process.env.PUBLIC_ORIGIN || `${proto}://${host}`).replace(/\/+$/, '');
+  if (isPrivate && shareToken) {
+    return `${base}/read/private?token=${encodeURIComponent(shareToken)}`;
+  }
+  return `${base}/read/${encodeURIComponent(bookId)}`;
+}
+
+function sanitizeSimpleContentLocal(
+  raw: unknown,
+  meta: { title: string; subtitle: string; authorName: string; language: string; category: string; endNote: string; paperTone: StoredBook['settings']['paperTone'] }
+) {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const rawChapters = Array.isArray(obj.chapters) ? obj.chapters : [];
+  const rawPages = Array.isArray(obj.pages) ? obj.pages : [];
+
+  const chapters: Array<{ id: string; title: string; startPageIndex: number }> = [];
+  const pages: Array<{
+    id: string;
+    chapterTitle?: string;
+    heading?: string;
+    body: string;
+    imageDataUrl?: string;
+    imageCaption?: string;
+    order: number;
+  }> = [];
+
+  if (rawPages.length > 0) {
+    for (let i = 0; i < Math.min(rawPages.length, 2000); i += 1) {
+      const p = rawPages[i] as Record<string, unknown>;
+      if (!p || typeof p !== 'object') continue;
+      const img =
+        typeof p.imageDataUrl === 'string' &&
+        /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(p.imageDataUrl)
+          ? p.imageDataUrl
+          : undefined;
+      pages.push({
+        id: cleanText(p.id, 40) || `p_${i + 1}`,
+        chapterTitle: cleanText(p.chapterTitle, 140) || undefined,
+        heading: cleanText(p.heading, 160) || undefined,
+        body: typeof p.body === 'string' ? p.body.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').slice(0, 12000) : '',
+        imageDataUrl: img,
+        imageCaption: cleanText(p.imageCaption, 180) || undefined,
+        order: i,
+      });
+    }
+    for (let i = 0; i < Math.min(rawChapters.length, 300); i += 1) {
+      const c = rawChapters[i] as Record<string, unknown>;
+      if (!c || typeof c !== 'object') continue;
+      chapters.push({
+        id: cleanText(c.id, 40) || `ch_${i + 1}`,
+        title: cleanText(c.title, 140) || `Chapter ${i + 1}`,
+        startPageIndex: Math.max(0, Math.min(Math.max(0, pages.length - 1), Math.floor(Number(c.startPageIndex) || 0))),
+      });
+    }
+  } else if (rawChapters.length > 0) {
+    let order = 0;
+    for (let i = 0; i < Math.min(rawChapters.length, 300); i += 1) {
+      const c = rawChapters[i] as Record<string, unknown>;
+      if (!c || typeof c !== 'object') continue;
+      const chTitle = cleanText(c.title, 140) || `Chapter ${i + 1}`;
+      chapters.push({ id: cleanText(c.id, 40) || `ch_${i + 1}`, title: chTitle, startPageIndex: order });
+      const bodyRaw = typeof c.body === 'string' ? c.body.trim() : '';
+      const words = bodyRaw ? bodyRaw.split(/\s+/) : [];
+      const chunks: string[] = [];
+      let current = '';
+      for (const w of words) {
+        if (current.length + w.length + 1 > 1550 && current) {
+          chunks.push(current);
+          current = w;
+        } else {
+          current = current ? `${current} ${w}` : w;
+        }
+      }
+      if (current) chunks.push(current);
+      if (chunks.length === 0) chunks.push('');
+      for (let k = 0; k < chunks.length && order < 2000; k += 1) {
+        pages.push({
+          id: `p_${order + 1}`,
+          chapterTitle: k === 0 ? chTitle : undefined,
+          body: chunks[k],
+          order,
+        });
+        order += 1;
+      }
+      const imgs = Array.isArray(c.images) ? c.images : [];
+      for (let j = 0; j < Math.min(imgs.length, 30) && order < 2000; j += 1) {
+        const im = imgs[j] as Record<string, unknown>;
+        const dataUrl =
+          im && typeof im.dataUrl === 'string' && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(im.dataUrl)
+            ? im.dataUrl
+            : '';
+        if (!dataUrl) continue;
+        pages.push({
+          id: `p_${order + 1}`,
+          chapterTitle: chTitle,
+          body: '',
+          imageDataUrl: dataUrl,
+          imageCaption: cleanText(im.name, 160) || chTitle,
+          order,
+        });
+        order += 1;
+      }
+    }
+    if (meta.endNote && order < 2000) {
+      pages.push({ id: `p_${order + 1}`, heading: meta.endNote, body: meta.title, order });
+    }
+  }
+
+  if (pages.length === 0) {
+    pages.push({ id: 'p_1', heading: meta.title, body: '', order: 0 });
+  }
+
+  const rawSettings = (obj.settings && typeof obj.settings === 'object' ? obj.settings : {}) as Record<string, unknown>;
+  const settings: StoredBook['settings'] = {
+    layout: rawSettings.layout === 'single' ? 'single' : 'spread',
+    paperTone: normalizePaperTone(rawSettings.paperTone || meta.paperTone),
+    aspectRatio:
+      rawSettings.aspectRatio === '4:5' || rawSettings.aspectRatio === '2:3' || rawSettings.aspectRatio === '16:10'
+        ? rawSettings.aspectRatio
+        : '3:4',
+    direction: rawSettings.direction === 'rtl' ? 'rtl' : 'ltr',
+    showPageNumbers: rawSettings.showPageNumbers !== false,
+  };
+
+  return {
+    payload: {
+      format: 'chithrika-flipbook-payload',
+      schemaVersion: 1,
+      title: meta.title,
+      subtitle: meta.subtitle || undefined,
+      authorName: meta.authorName,
+      language: meta.language,
+      category: meta.category,
+      endNote: meta.endNote || undefined,
+      chapters,
+      pages,
+      settings,
+      createdAt: new Date().toISOString(),
+    },
+    pageCount: pages.length,
+    chapterCount: chapters.length,
+    settings,
+    editableChapters: Array.isArray(obj.editableChapters)
+      ? obj.editableChapters
+      : rawChapters.map((ch, idx) => {
+          const c = (ch && typeof ch === 'object' ? ch : {}) as Record<string, unknown>;
+          return {
+            id: cleanText(c.id, 40) || `ch_${idx + 1}`,
+            title: cleanText(c.title, 140) || `Chapter ${idx + 1}`,
+            body: typeof c.body === 'string' ? c.body : '',
+            images: Array.isArray(c.images) ? c.images : [],
+          };
+        }),
+  };
+}
+
+function toPublicBook(book: StoredBook, analytics?: ReturnType<typeof getBookAnalyticsLocal>) {
   const { contact } = book.author;
+  const paperTheme = normalizePaperTone(book.settings?.paperTone);
   return {
     id: book.id,
     title: book.title,
+    subtitle: book.subtitle || undefined,
     description: book.description,
+    endNote: book.endNote || undefined,
     category: book.category,
     language: book.language,
     tags: book.tags,
@@ -468,8 +740,13 @@ function toPublicBook(book: StoredBook) {
     encryptedSizeBytes: book.encryptedSizeBytes,
     ciphertextSha256: book.ciphertextSha256,
     packageVersion: book.packageVersion,
+    paperTheme,
+    contentFormat: book.contentFormat || 'cpbk-v1',
+    pricingMode: book.pricingMode || 'free',
+    priceCents: book.priceCents || 0,
+    currency: book.currency || 'INR',
     coverUrl: `/api/publish/books/${encodeURIComponent(book.id)}/cover?v=${book.coverVersion || book.edition}`,
-    settings: book.settings,
+    settings: { ...book.settings, paperTone: paperTheme },
     author: {
       slug: book.author.slug,
       displayName: book.author.displayName,
@@ -485,6 +762,7 @@ function toPublicBook(book: StoredBook) {
     publishedAt: book.publishedAt,
     updatedAt: book.updatedAt,
     readCount: book.readCount,
+    ...(analytics ? { analytics } : {}),
   };
 }
 
@@ -623,7 +901,7 @@ async function startServer() {
     const published = db.books
       .filter((b) => b.status === 'published' && b.visibility === 'public')
       .sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt))
-      .map(toPublicBook);
+      .map((b) => toPublicBook(b));
 
     const recentlyPublished = published.slice(0, 8);
     const popularDiscoveries = [...published]
@@ -694,7 +972,7 @@ async function startServer() {
         }
         return true;
       })
-      .map(toPublicBook);
+      .map((b) => toPublicBook(b));
 
     if (sort === 'popular') {
       filtered.sort((a, b) => b.readCount - a.readCount || Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
@@ -707,7 +985,7 @@ async function startServer() {
     res.json({ books: filtered, total: filtered.length });
   });
 
-  // Public single book metadata (allows unlisted direct links; blocks unpublished)
+  // Public single book metadata (allows unlisted direct links via token; blocks unpublished)
   app.get('/api/publish/books/:bookId', (req, res) => {
     const bookId = req.params.bookId;
     if (!ID_PATTERN.test(bookId)) {
@@ -720,11 +998,455 @@ async function startServer() {
       res.status(404).json({ error: 'Book not found.' });
       return;
     }
-    if (book.status !== 'published') {
+    const owner = getAuthenticatedAuthorLocal(db, req);
+    const isOwner = Boolean(owner && book.ownerId && owner.id === book.ownerId);
+    if (book.status !== 'published' && !isOwner) {
       res.status(403).json({ error: 'This publication is currently unpublished.' });
       return;
     }
-    res.json({ book: toPublicBook(book) });
+    const isPrivate = Boolean(book.isPrivate || book.visibility !== 'public');
+    const providedToken = cleanText(req.query.token, 96);
+    const tokenOk = Boolean(book.shareToken && providedToken && timingSafeCompareStrings(providedToken, book.shareToken));
+    if (isPrivate && !isOwner && !tokenOk && book.contentFormat === 'plain-json') {
+      res.status(403).json({ error: 'This book requires a valid private share link.' });
+      return;
+    }
+    const analytics = getBookAnalyticsLocal(db, bookId);
+    res.json({ book: toPublicBook(book, analytics) });
+  });
+
+  // Author account auth for Novel Desk
+  app.post('/api/publish/auth/register', rateLimit('auth-register', 12, 10 * 60_000), (req, res) => {
+    const email = cleanText(req.body?.email, 160).toLowerCase();
+    const displayName = cleanText(req.body?.displayName, 80);
+    const bio = cleanText(req.body?.bio, 400);
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!SIMPLE_EMAIL_PATTERN.test(email) || displayName.length < 2 || password.length < 6) {
+      res.status(400).json({ error: 'Enter a valid email, name (2+ chars), and password (6+ chars).' });
+      return;
+    }
+    const db = loadDb();
+    db.accounts = db.accounts || [];
+    db.sessions = db.sessions || [];
+    if (db.accounts.some((a) => a.email === email)) {
+      res.status(409).json({ error: 'An account with this email already exists.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const account: AuthorAccount = {
+      id: `acc_${crypto.randomBytes(6).toString('hex')}`,
+      email,
+      displayName,
+      bio: bio || undefined,
+      passwordHash: hashSecret(password),
+      createdAt: now,
+      updatedAt: now,
+    };
+    const token = `aut_${crypto.randomBytes(32).toString('base64url')}`;
+    db.accounts.push(account);
+    db.sessions.push({
+      tokenHash: hashSessionToken(token),
+      accountId: account.id,
+      expiresAt: Date.now() + AUTHOR_SESSION_TTL_MS,
+    });
+    saveDb(db);
+    res.status(201).json({
+      token,
+      account: { id: account.id, email: account.email, displayName: account.displayName, bio: account.bio },
+    });
+  });
+
+  app.post('/api/publish/auth/login', rateLimit('auth-login', 20, 5 * 60_000), (req, res) => {
+    const email = cleanText(req.body?.email, 160).toLowerCase();
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!SIMPLE_EMAIL_PATTERN.test(email) || !password) {
+      res.status(400).json({ error: 'Email and password are required.' });
+      return;
+    }
+    const db = loadDb();
+    const account = (db.accounts || []).find((a) => a.email === email);
+    if (!account || !verifySecret(password, account.passwordHash)) {
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+    db.sessions = db.sessions || [];
+    const token = `aut_${crypto.randomBytes(32).toString('base64url')}`;
+    db.sessions.push({
+      tokenHash: hashSessionToken(token),
+      accountId: account.id,
+      expiresAt: Date.now() + AUTHOR_SESSION_TTL_MS,
+    });
+    saveDb(db);
+    res.json({
+      token,
+      account: { id: account.id, email: account.email, displayName: account.displayName, bio: account.bio },
+    });
+  });
+
+  app.post('/api/publish/auth/logout', (req, res) => {
+    const token = extractBearerToken(req);
+    if (token && token.startsWith('aut_')) {
+      const db = loadDb();
+      const tokenHash = hashSessionToken(token);
+      db.sessions = (db.sessions || []).filter((s) => s.tokenHash !== tokenHash);
+      saveDb(db);
+    }
+    res.json({ loggedOut: true });
+  });
+
+  app.get('/api/publish/auth/me', (req, res) => {
+    const db = loadDb();
+    const account = getAuthenticatedAuthorLocal(db, req);
+    if (!account) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    res.json({
+      account: { id: account.id, email: account.email, displayName: account.displayName, bio: account.bio },
+    });
+  });
+
+  // Direct private link reader — NO decrypt key required
+  app.get('/api/publish/private/:token', rateLimit('private-read', 90, 60_000), (req, res) => {
+    const shareToken = cleanText(req.params.token, 96);
+    if (!SHARE_TOKEN_PATTERN.test(shareToken)) {
+      res.status(400).json({ error: 'Invalid private share link.' });
+      return;
+    }
+    const db = loadDb();
+    const book = db.books.find(
+      (b) => b.isPrivate && b.shareToken && timingSafeCompareStrings(b.shareToken, shareToken)
+    );
+    if (!book) {
+      res.status(404).json({ error: 'This private link is invalid or has been revoked.' });
+      return;
+    }
+    if (book.status !== 'published') {
+      res.status(403).json({ error: 'This book is currently unavailable.' });
+      return;
+    }
+    try {
+      const pkgPath = resolveSafeChild(PACKAGES_DIR, book.packageFilename);
+      if (!fs.existsSync(pkgPath)) {
+        res.status(404).json({ error: 'Book content is unavailable.' });
+        return;
+      }
+      const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+      const analytics = getBookAnalyticsLocal(db, book.id);
+      const isPlain = book.contentFormat !== 'cpbk-v1' && parsed?.format !== 'chithrika-cpbk';
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('X-Robots-Tag', 'noindex, noarchive');
+      res.json({
+        book: toPublicBook(book, analytics),
+        content: isPlain ? parsed : null,
+        envelope: isPlain ? null : parsed,
+        analytics,
+      });
+    } catch {
+      res.status(500).json({ error: 'Could not read private book.' });
+    }
+  });
+
+  // Direct book content endpoint
+  app.get('/api/publish/books/:bookId/content', rateLimit('read-content', 120, 60_000), (req, res) => {
+    const bookId = req.params.bookId;
+    if (!ID_PATTERN.test(bookId)) {
+      res.status(400).json({ error: 'Invalid book ID.' });
+      return;
+    }
+    const db = loadDb();
+    const book = db.books.find((b) => b.id === bookId);
+    if (!book) {
+      res.status(404).json({ error: 'Book not found.' });
+      return;
+    }
+    const owner = getAuthenticatedAuthorLocal(db, req);
+    const isOwner = Boolean(owner && book.ownerId && owner.id === book.ownerId);
+    if (book.status !== 'published' && !isOwner) {
+      res.status(403).json({ error: 'Reading access is closed for this unpublished book.' });
+      return;
+    }
+    const isPrivate = Boolean(book.isPrivate);
+    const providedToken = cleanText(req.query.token, 96);
+    const tokenOk = Boolean(book.shareToken && providedToken && timingSafeCompareStrings(providedToken, book.shareToken));
+    if (isPrivate && !isOwner && !tokenOk) {
+      res.status(403).json({ error: 'A valid private link is required to read this book.' });
+      return;
+    }
+    try {
+      const pkgPath = resolveSafeChild(PACKAGES_DIR, book.packageFilename);
+      if (!fs.existsSync(pkgPath)) {
+        res.status(404).json({ error: 'Book content is unavailable.' });
+        return;
+      }
+      const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+      const analytics = getBookAnalyticsLocal(db, bookId);
+      const isPlain = book.contentFormat !== 'cpbk-v1' && parsed?.format !== 'chithrika-cpbk';
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (isPrivate) res.setHeader('X-Robots-Tag', 'noindex, noarchive');
+      res.json({
+        book: toPublicBook(book, analytics),
+        content: isPlain ? parsed : null,
+        envelope: isPlain ? null : parsed,
+        analytics,
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to retrieve book content.' });
+    }
+  });
+
+  // Public + owner IP-hashed analytics
+  app.get('/api/publish/books/:bookId/analytics', (req, res) => {
+    const bookId = req.params.bookId;
+    if (!ID_PATTERN.test(bookId)) {
+      res.status(400).json({ error: 'Invalid book ID.' });
+      return;
+    }
+    const db = loadDb();
+    const book = db.books.find((b) => b.id === bookId);
+    if (!book) {
+      res.status(404).json({ error: 'Book not found.' });
+      return;
+    }
+    const owner = getAuthenticatedAuthorLocal(db, req);
+    const isOwner = Boolean(owner && book.ownerId && owner.id === book.ownerId);
+    const providedToken = cleanText(req.query.token, 96);
+    const tokenOk = Boolean(book.shareToken && providedToken && timingSafeCompareStrings(providedToken, book.shareToken));
+    if (book.isPrivate && !isOwner && !tokenOk) {
+      res.status(403).json({ error: 'Analytics are private for this book.' });
+      return;
+    }
+    res.json({ analytics: getBookAnalyticsLocal(db, bookId) });
+  });
+
+  app.post('/api/publish/books/:bookId/track', rateLimit('track', 180, 60_000), (req, res) => {
+    const bookId = req.params.bookId;
+    if (!ID_PATTERN.test(bookId)) {
+      res.status(400).json({ error: 'Invalid book ID.' });
+      return;
+    }
+    const db = loadDb();
+    const book = db.books.find((b) => b.id === bookId);
+    if (!book) {
+      res.status(404).json({ error: 'Book not found.' });
+      return;
+    }
+    const owner = getAuthenticatedAuthorLocal(db, req);
+    const isOwner = Boolean(owner && book.ownerId && owner.id === book.ownerId);
+    const bodyToken = cleanText(req.body?.token, 96);
+    const tokenOk = Boolean(book.shareToken && bodyToken && timingSafeCompareStrings(bodyToken, book.shareToken));
+    if (book.isPrivate && !isOwner && !tokenOk) {
+      res.status(403).json({ error: 'Unauthorized.' });
+      return;
+    }
+
+    const event = req.body?.event === 'page' ? 'page' : 'view';
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const ipHash = hashViewerIpLocal(bookId, ip);
+    const now = new Date().toISOString();
+    db.viewers = db.viewers || [];
+    db.pageViews = db.pageViews || [];
+
+    let viewer = db.viewers.find((v) => v.bookId === bookId && v.ipHash === ipHash);
+    if (!viewer) {
+      viewer = { bookId, ipHash, viewCount: 0, firstViewedAt: now, lastViewedAt: now };
+      db.viewers.push(viewer);
+    }
+    if (event === 'view') {
+      viewer.viewCount += 1;
+      viewer.lastViewedAt = now;
+      book.readCount += 1;
+      db.stats.totalReadRequests += 1;
+    } else {
+      viewer.lastViewedAt = now;
+      if (viewer.viewCount === 0) viewer.viewCount = 1;
+      const pageIndex = Math.max(0, Math.min(2000, Math.floor(Number(req.body?.pageIndex) || 0)));
+      let pv = db.pageViews.find((p) => p.bookId === bookId && p.ipHash === ipHash && p.pageIndex === pageIndex);
+      if (!pv) {
+        pv = { bookId, ipHash, pageIndex, viewCount: 0, lastViewedAt: now };
+        db.pageViews.push(pv);
+      }
+      pv.viewCount += 1;
+      pv.lastViewedAt = now;
+    }
+    saveDb(db);
+    res.json({ analytics: getBookAnalyticsLocal(db, bookId) });
+  });
+
+  // Owner Novel Desk endpoints
+  app.get('/api/publish/my-books', (req, res) => {
+    const db = loadDb();
+    const account = getAuthenticatedAuthorLocal(db, req);
+    if (!account) {
+      res.status(401).json({ error: 'Author sign-in required.' });
+      return;
+    }
+    const mine = db.books
+      .filter((b) => b.ownerId === account.id)
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+      .map((b) => {
+        const analytics = getBookAnalyticsLocal(db, b.id);
+        const isPrivate = Boolean(b.isPrivate);
+        return {
+          ...toPublicBook(b, analytics),
+          isPrivate,
+          shareToken: isPrivate ? b.shareToken || null : null,
+          readUrl: buildShareUrlLocal(req, b.id, isPrivate, b.shareToken),
+          analytics,
+        };
+      });
+    res.json({ books: mine, total: mine.length });
+  });
+
+  app.get('/api/publish/my-books/:bookId', (req, res) => {
+    const db = loadDb();
+    const account = getAuthenticatedAuthorLocal(db, req);
+    if (!account) {
+      res.status(401).json({ error: 'Author sign-in required.' });
+      return;
+    }
+    const book = db.books.find((b) => b.id === req.params.bookId && b.ownerId === account.id);
+    if (!book) {
+      res.status(404).json({ error: 'Book not found in your Novel Desk.' });
+      return;
+    }
+    let chapters: unknown[] = [];
+    try {
+      const pkgPath = resolveSafeChild(PACKAGES_DIR, book.packageFilename);
+      if (fs.existsSync(pkgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf-8')) as Record<string, unknown>;
+        if (Array.isArray(parsed.editableChapters)) chapters = parsed.editableChapters;
+      }
+    } catch {
+      chapters = [];
+    }
+    const analytics = getBookAnalyticsLocal(db, book.id);
+    const isPrivate = Boolean(book.isPrivate);
+    res.json({
+      book: {
+        ...toPublicBook(book, analytics),
+        isPrivate,
+        shareToken: isPrivate ? book.shareToken || null : null,
+        readUrl: buildShareUrlLocal(req, book.id, isPrivate, book.shareToken),
+        analytics,
+        chapters,
+      },
+    });
+  });
+
+  app.patch('/api/publish/my-books/:bookId', (req, res) => {
+    const db = loadDb();
+    const account = getAuthenticatedAuthorLocal(db, req);
+    if (!account) {
+      res.status(401).json({ error: 'Author sign-in required.' });
+      return;
+    }
+    const book = db.books.find((b) => b.id === req.params.bookId && b.ownerId === account.id);
+    if (!book) {
+      res.status(404).json({ error: 'Book not found in your Novel Desk.' });
+      return;
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    if (body.title !== undefined) {
+      const t = cleanText(body.title, 120);
+      if (t.length < 2) {
+        res.status(400).json({ error: 'Valid title is required.' });
+        return;
+      }
+      book.title = t;
+    }
+    if (body.description !== undefined) book.description = cleanText(body.description, 600);
+    if (body.subtitle !== undefined) book.subtitle = cleanText(body.subtitle, 160);
+    if (body.endNote !== undefined) book.endNote = cleanText(body.endNote, 120);
+    if (body.category !== undefined && SAFE_CATEGORIES.has(cleanText(body.category, 60))) {
+      book.category = cleanText(body.category, 60);
+    }
+    if (body.language !== undefined && SAFE_LANGUAGES.has(cleanText(body.language, 40))) {
+      book.language = cleanText(body.language, 40);
+    }
+    if (body.paperTheme !== undefined) {
+      book.settings.paperTone = normalizePaperTone(body.paperTheme);
+    }
+    if (body.status === 'published' || body.status === 'unpublished') {
+      book.status = body.status;
+    }
+    let isPrivate = Boolean(book.isPrivate);
+    if (body.visibility === 'private' || body.visibility === 'unlisted') isPrivate = true;
+    if (body.visibility === 'public') isPrivate = false;
+    if (typeof body.isPrivate === 'boolean') isPrivate = body.isPrivate;
+    book.isPrivate = isPrivate;
+    book.visibility = isPrivate ? 'unlisted' : 'public';
+    if (isPrivate && (!book.shareToken || body.regenerateShareToken === true)) {
+      book.shareToken = crypto.randomBytes(24).toString('base64url');
+    } else if (!isPrivate) {
+      book.shareToken = null;
+    }
+    if (body.coverDataUrl) {
+      const cover = parseCoverDataUrl(body.coverDataUrl);
+      if (cover) {
+        const nextCoverFilename = `${book.id}.${cover.ext}`;
+        writeFileAtomic(COVERS_DIR, nextCoverFilename, cover.buffer);
+        if (book.coverFilename !== nextCoverFilename) deleteFileSafe(COVERS_DIR, book.coverFilename);
+        book.coverFilename = nextCoverFilename;
+        book.coverMime = cover.mime;
+        book.coverVersion = (book.coverVersion || 1) + 1;
+      }
+    }
+    if (body.content && typeof body.content === 'object') {
+      const built = sanitizeSimpleContentLocal(body.content, {
+        title: book.title,
+        subtitle: book.subtitle || '',
+        authorName: book.author.displayName,
+        language: book.language,
+        category: book.category,
+        endNote: book.endNote || 'THE END',
+        paperTone: book.settings.paperTone,
+      });
+      if (built) {
+        const buf = Buffer.from(JSON.stringify({ ...built.payload, editableChapters: built.editableChapters }), 'utf-8');
+        writeFileAtomic(PACKAGES_DIR, book.packageFilename, buf);
+        book.pageCount = built.pageCount;
+        book.chapterCount = built.chapterCount;
+        book.encryptedSizeBytes = buf.length;
+        book.ciphertextSha256 = crypto.createHash('sha256').update(buf).digest('hex');
+        book.settings = built.settings;
+        book.edition += 1;
+        book.contentFormat = 'plain-json';
+      }
+    }
+    book.updatedAt = new Date().toISOString();
+    saveDb(db);
+    const analytics = getBookAnalyticsLocal(db, book.id);
+    res.json({
+      book: {
+        ...toPublicBook(book, analytics),
+        isPrivate,
+        shareToken: isPrivate ? book.shareToken || null : null,
+        readUrl: buildShareUrlLocal(req, book.id, isPrivate, book.shareToken),
+        analytics,
+      },
+    });
+  });
+
+  app.delete('/api/publish/my-books/:bookId', (req, res) => {
+    const db = loadDb();
+    const account = getAuthenticatedAuthorLocal(db, req);
+    if (!account) {
+      res.status(401).json({ error: 'Author sign-in required.' });
+      return;
+    }
+    const idx = db.books.findIndex((b) => b.id === req.params.bookId && b.ownerId === account.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Book not found in your Novel Desk.' });
+      return;
+    }
+    const [removed] = db.books.splice(idx, 1);
+    deleteFileSafe(PACKAGES_DIR, removed.packageFilename);
+    deleteFileSafe(COVERS_DIR, removed.coverFilename);
+    db.viewers = (db.viewers || []).filter((v) => v.bookId !== removed.id);
+    db.pageViews = (db.pageViews || []).filter((p) => p.bookId !== removed.id);
+    saveDb(db);
+    res.json({ deleted: true, bookId: removed.id });
   });
 
   // Stream encrypted flipbook package (.cpbk) — strictly unavailable when unpublished
@@ -865,7 +1587,7 @@ async function startServer() {
         bio: newest.author.bio,
         contact: newest.author.contact,
         bookCount: books.length,
-        books: books.map(toPublicBook),
+        books: books.map((b) => toPublicBook(b)),
       },
     });
   });
@@ -884,11 +1606,19 @@ async function startServer() {
           : {}) as Record<string, unknown>;
 
         const title = cleanText(body.title, 120);
+        const subtitle = cleanText(body.subtitle, 160);
         const description = cleanText(body.description, 600);
+        const endNote = cleanText(body.endNote, 120) || 'THE END';
         const category = cleanText(body.category, 60);
         const language = cleanText(body.language, 40);
-        const visibility: 'public' | 'unlisted' =
-          body.visibility === 'unlisted' ? 'unlisted' : 'public';
+        const isPrivate =
+          body.visibility === 'private' || body.visibility === 'unlisted' || body.isPrivate === true;
+        const visibility: 'public' | 'unlisted' = isPrivate ? 'unlisted' : 'public';
+        const paperTheme = normalizePaperTone(
+          body.paperTheme || (body.content as Record<string, unknown> | undefined)?.paperTone
+        );
+        const status: 'published' | 'unpublished' =
+          body.status === 'unpublished' ? 'unpublished' : 'published';
 
         const tagsRaw = Array.isArray(body.tags) ? body.tags : [];
         const tags = tagsRaw
@@ -896,20 +1626,18 @@ async function startServer() {
           .filter(Boolean)
           .slice(0, 8);
 
+        const db = loadDb();
+        const ownerAccount = getAuthenticatedAuthorLocal(db, req);
+
         const authorRaw = (body.author && typeof body.author === 'object'
           ? body.author
           : {}) as Record<string, unknown>;
-        const displayName = cleanText(authorRaw.displayName, 80);
-        const bio = cleanText(authorRaw.bio, 400);
+        const displayName = cleanText(authorRaw.displayName, 80) || ownerAccount?.displayName || '';
+        const bio = cleanText(authorRaw.bio, 400) || ownerAccount?.bio || '';
 
         if (!title || title.length < 2) {
           recordFailedUpload();
           res.status(400).json({ error: 'Book title is required (min 2 characters).' });
-          return;
-        }
-        if (!description || description.length < 10) {
-          recordFailedUpload();
-          res.status(400).json({ error: 'Short description is required (min 10 characters).' });
           return;
         }
         if (!SAFE_CATEGORIES.has(category)) {
@@ -937,18 +1665,59 @@ async function startServer() {
           return;
         }
 
-        const sanitizedPkg = sanitizeEnvelope(body.encryptedPackage);
-        if (!sanitizedPkg) {
-          recordFailedUpload();
-          res.status(400).json({
-            error: `Invalid or corrupted encrypted Chithrika package (must be AES-256-GCM v1 under ${Math.round(MAX_PACKAGE_BYTES / (1024 * 1024))} MB with verified SHA-256).`,
+        const isLegacyEncrypted = Boolean(body.encryptedPackage && !body.content);
+        let storedBuf: Buffer;
+        let pageCount = 1;
+        let chapterCount = 1;
+        let ciphertextSha256 = '';
+        let settings: StoredBook['settings'];
+        let contentFormat: 'plain-json' | 'cpbk-v1' = 'plain-json';
+
+        if (isLegacyEncrypted) {
+          const sanitizedPkg = sanitizeEnvelope(body.encryptedPackage);
+          if (!sanitizedPkg) {
+            recordFailedUpload();
+            res.status(400).json({ error: 'Invalid or corrupted encrypted package.' });
+            return;
+          }
+          storedBuf = sanitizedPkg.envelopeBuf;
+          pageCount = sanitizedPkg.pageCount;
+          chapterCount = sanitizedPkg.chapterCount;
+          ciphertextSha256 = sanitizedPkg.ciphertextSha256;
+          settings = sanitizedPkg.settings;
+          contentFormat = 'cpbk-v1';
+        } else {
+          const built = sanitizeSimpleContentLocal(body.content || { chapters: body.chapters || [] }, {
+            title,
+            subtitle,
+            authorName: displayName,
+            language,
+            category,
+            endNote,
+            paperTone: paperTheme,
           });
-          return;
+          if (!built) {
+            recordFailedUpload();
+            res.status(400).json({ error: 'Book content is required.' });
+            return;
+          }
+          storedBuf = Buffer.from(
+            JSON.stringify({ ...built.payload, editableChapters: built.editableChapters }),
+            'utf-8'
+          );
+          if (storedBuf.length > MAX_PACKAGE_BYTES) {
+            recordFailedUpload();
+            res.status(413).json({ error: 'Book content exceeds configured size limit.' });
+            return;
+          }
+          pageCount = built.pageCount;
+          chapterCount = built.chapterCount;
+          ciphertextSha256 = crypto.createHash('sha256').update(storedBuf).digest('hex');
+          settings = built.settings;
         }
 
-        const db = loadDb();
         const currentUsed = getTotalStorageUsed(db);
-        if (currentUsed + sanitizedPkg.envelopeBuf.length > STORAGE_QUOTA_BYTES) {
+        if (currentUsed + storedBuf.length > STORAGE_QUOTA_BYTES) {
           recordFailedUpload();
           res.status(507).json({
             error: 'Free-tier storage quota reached. Please contact the platform administrator.',
@@ -956,21 +1725,19 @@ async function startServer() {
           return;
         }
 
-        // Generate book ID, high-entropy management token, and recovery code
         const bookId = `bk_${crypto.randomBytes(5).toString('hex')}`;
         const managementToken = `chk_${crypto.randomBytes(28).toString('base64url')}`;
         const recoveryCode = `rec_${crypto.randomBytes(18).toString('base64url')}`;
+        const shareToken = isPrivate ? crypto.randomBytes(24).toString('base64url') : null;
 
-        pkgFilename = `${bookId}.cpbk`;
+        pkgFilename = contentFormat === 'cpbk-v1' ? `${bookId}.cpbk` : `${bookId}.json`;
         coverFilename = `${bookId}.${parsedCover.ext}`;
 
-        writeFileAtomic(PACKAGES_DIR, pkgFilename, sanitizedPkg.envelopeBuf);
+        writeFileAtomic(PACKAGES_DIR, pkgFilename, storedBuf);
         writeFileAtomic(COVERS_DIR, coverFilename, parsedCover.buffer);
 
         const now = new Date().toISOString();
         const contact = buildAuthorContact(authorRaw);
-
-        // Optional private contact hash (never stored plaintext when author keeps contact private)
         const privateEmailRaw = cleanText(authorRaw.email, 160);
         const privateContactNoteHash =
           !authorRaw.makeContactPublic && privateEmailRaw
@@ -980,22 +1747,32 @@ async function startServer() {
         const record: StoredBook = {
           id: bookId,
           title,
-          description,
+          subtitle: subtitle || undefined,
+          description: description || '',
+          endNote,
           category,
           language,
           tags,
           visibility,
-          status: 'published',
+          status,
           edition: 1,
-          pageCount: sanitizedPkg.pageCount,
-          chapterCount: sanitizedPkg.chapterCount,
-          encryptedSizeBytes: sanitizedPkg.envelopeBuf.length,
-          ciphertextSha256: sanitizedPkg.ciphertextSha256,
-          packageVersion: sanitizedPkg.packageVersion,
+          coverVersion: 1,
+          pageCount,
+          chapterCount,
+          encryptedSizeBytes: storedBuf.length,
+          ciphertextSha256,
+          packageVersion: 1,
           packageFilename: pkgFilename,
           coverFilename,
           coverMime: parsedCover.mime,
-          settings: sanitizedPkg.settings,
+          settings,
+          ownerId: ownerAccount?.id,
+          isPrivate,
+          shareToken,
+          contentFormat,
+          pricingMode: 'free',
+          priceCents: 0,
+          currency: 'INR',
           author: {
             slug: slugifyAuthor(displayName),
             displayName,
@@ -1014,21 +1791,29 @@ async function startServer() {
         db.stats.totalUploads += 1;
         saveDb(db);
 
+        const readPath =
+          isPrivate && shareToken
+            ? `/read/private?token=${encodeURIComponent(shareToken)}`
+            : `/read/${bookId}`;
+
         res.status(201).json({
           bookId,
           edition: record.edition,
-          readPath: `/read/${bookId}`,
+          readPath,
+          readUrl: buildShareUrlLocal(req, bookId, isPrivate, shareToken),
           detailPath: `/books/${bookId}`,
+          isPrivate,
+          shareToken,
+          visibility: isPrivate ? 'private' : 'public',
+          status: record.status,
+          paperTheme,
+          contentFormat,
+          encryptedSizeBytes: record.encryptedSizeBytes,
+          ciphertextSha256: record.ciphertextSha256,
           managementToken,
           recoveryCode,
-          ciphertextSha256: record.ciphertextSha256,
-          encryptedSizeBytes: record.encryptedSizeBytes,
-          visibility: record.visibility,
-          warning:
-            'Save your management token and recovery code now. They are stored only as cryptographic hashes and cannot be displayed again.',
         });
       } catch {
-        // Prevent orphaned storage files if publishing fails midway
         if (pkgFilename) deleteFileSafe(PACKAGES_DIR, pkgFilename);
         if (coverFilename) deleteFileSafe(COVERS_DIR, coverFilename);
         recordFailedUpload();
