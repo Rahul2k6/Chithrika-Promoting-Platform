@@ -1,5 +1,6 @@
 import { motion, MotionConfig, useScroll, useSpring } from 'framer-motion';
 import { useState } from 'react';
+import { AppScreensSection } from './components/AppScreensSection';
 import { CineLinkSection } from './components/CineLinkSection';
 import { ContactModal } from './components/ContactModal';
 import {
@@ -77,6 +78,7 @@ export default function App() {
             <HomePublishSection />
             <JourneySection />
             <WorkspaceSection />
+            <AppScreensSection />
             <CineLinkSection />
             <CreatorsSection />
             <OfflinePhilosophySection />
